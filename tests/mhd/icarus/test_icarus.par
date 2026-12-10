@@ -5,11 +5,11 @@
  &filelist
         autoconvert   = .true.
         saveprim      = .true.
-        base_filename ='./icarus_2015_5CMEs'
+        base_filename ='test_dec7/icarus_2015_lindepowel'
         convert_type  = 'vtuBCCmpi'
         slice_type    = 'csv'
         nocartesian   = .true.
-        nwauxio       = 3
+        nwauxio       = 5
 
 
 /
@@ -42,13 +42,15 @@
 
 
  &mhd_list
-       typedivbfix = 'powel'
-       divbdiff = 1.0
+       typedivbfix = 'lindepowel'
+       divbdiff = 0.08
        mhd_rotating_frame = .true.
        mhd_n_tracer = 1
        SI_unit = .false.
        mhd_particles = .true.
-       boundary_divbfix = F, T, F, F, F, F
+       !boundary_divbfix = F, T, F, F, F, F
+       boundary_divbfix      = T, T, F, F, F, F
+       boundary_divbfix_skip = 1, 0, 0, 0, 0, 0
  /
 
  &particles_list
@@ -61,7 +63,7 @@
  /
 
  &boundlist
-        typeboundary_min1 = 'bc_icarus', 'bc_icarus', 'asymm', 'asymm', 'bc_icarus', 'bc_icarus', 'asymm', 'asymm'
+        typeboundary_min1 = 'bc_icarus', 'bc_icarus', 'special', 'special', 'bc_icarus', 'bc_icarus', 'special', 'special'
         typeboundary_max1 = 5*'cont', 'special', 'cont', 'cont' 
         typeboundary_min2 =8*'symm'
         typeboundary_max2 =8*'symm'
@@ -112,10 +114,13 @@
 
 &icarus_list
         amr_criterion = 'tracing'
-        num_cmes = 5
+        num_cmes = 0
         relaxation = 10
-        cme_insertion = 7
+        cme_insertion = 0
         cme_parameter_file ='cme_euhforia_formatted.in'
         magnetogram_time = '2015-06-25T01:04:00' 
         amr_start_hour=0
 /
+ &eos_list
+        gamma=1.5d0
+ /

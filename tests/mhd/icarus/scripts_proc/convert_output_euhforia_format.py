@@ -12,8 +12,8 @@ import sys
 # Usage : python convert_output_euhforia_format.py relaxation 10 7 2015-06-25T01:04:00
 
 
-trajectory_data = sorted(glob.glob('../icarus_2015_5CMEs_particle_00000?.csv'))
-
+# trajectory_data = sorted(glob.glob('../test_dec7/icarus_2015_lindepowel_particle_00000?.csv'))
+trajectory_data = sorted(glob.glob('../test_inputs/da_st_surf_particle_00000?.csv'))
 
 
 ##### Reading in the passed arguments

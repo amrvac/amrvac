@@ -508,7 +508,7 @@ contains
         u_phi_corot = -omega_frame * r * sin_theta ! if  radial flow as inner BC in the inertial frame
         
         !u_phi_corot = -omega_frame * (r - r_boundary) * sin_theta ! if radial flow as inner BC in the corotating frame
-        bphi = 0.d0                                         ! (u_phi_corot / ur) * br (creates divB)
+        bphi = 0.0 !(u_phi_corot / ur) * br                                        ! (u_phi_corot / ur) * br (creates divB)
 
 
         ! Fill primitive variables
@@ -547,6 +547,7 @@ contains
     integer :: i
     double precision :: r_boundary
     double precision ::  r(ixO^S), theta(ixO^S), sin_theta(ixO^S)
+    double precision :: bmag(ixO^S), dsmin(ixO^S)
 
     ! output divB1
     call get_divb(w,ixI^L,ixO^L,divb)
@@ -566,17 +567,22 @@ contains
 
     call divvector(momentum,ixI^L,ixO^L,divmom)
     w(ixO^S,nw+3)=divmom(ixO^S)
+    r(ixO^S)         = x(ixO^S,1)
+    sin_theta(ixO^S) = sin(x(ixO^S,2))
 
-
+    w(ixO^S,nw+4) = (v(ixO^S,3) + omega_frame*(r)* sin_theta)*unit_velocity*1d-3 ! the unit in km/s
    ! w(ixO^S,nw+4) = (v(ixO^S,3) + &
    ! omega_frame*(r)* sin_theta)*unit_velocity*1d-3 ! the unit in km/s
+    bmag(ixO^S)  = sqrt(w(ixO^S,mag(1))**2 + w(ixO^S,mag(2))**2 + w(ixO^S,mag(3))**2)
+    dsmin(ixO^S) = min(block%ds(ixO^S,1), block%ds(ixO^S,2), block%ds(ixO^S,3))
+    w(ixO^S,nw+5) = abs(divb(ixO^S))*dsmin(ixO^S)/max(bmag(ixO^S),1.d-30)
 
   end subroutine specialvar_output
 
   subroutine specialvarnames_output(varnames)
     character(len=*) :: varnames
 
-    varnames='divB divV div_mom'
+    varnames='divB divV div_mom v3_inert divB_rel'
   end subroutine specialvarnames_output
 
 
@@ -798,23 +804,36 @@ contains
             br_bc  = w(ixOmax1, ix2, ix3, mag(1))
             rho_bc = w(ixOmax1, ix2, ix3, rho_)
             p_bc   = w(ixOmax1, ix2, ix3, p_)
-            r_ref  = x(ixOmax1, ix2, ix3, 1)
+            r_ref  = xprobmin1 !x(ixOmax1, ix2, ix3, 1)
 
-            do i = ixOmin1, ixOmax1-1   ! fill all other ghost cells
+            do i = ixOmin1, ixOmax1          ! all ghost layers, incl. the adjacent one
               r_g = x(i, ix2, ix3, 1)
+             ! if (i < ixOmax1) then          ! adjacent layer keeps the bc_data values
               w(i,ix2,ix3,mag(1)) = br_bc  * (r_ref / r_g)**2
               w(i,ix2,ix3,rho_)   = rho_bc * (r_ref / r_g)**2
-              w(i,ix2,ix3,mom(3)) = -omega_frame * (r_g)*sin(x(i, ix2, ix3, 2))
-              w(i,ix2,ix3,mag(3)) = -w(i,ix2,ix3,mag(1))*omega_frame * (r_g)&
-              *sin(x(i, ix2, ix3, 2))/w(i,ix2,ix3,mom(1))
-
-              ! (A) isothermal:
-              ! w(i,ix2,ix3,p_) = p_bc * ( w(i,ix2,ix3,rho_) / rho_bc )
-
-              ! (B) polytropic:
-              w(i,ix2,ix3,p_)  =  p_bc * ( w(i,ix2,ix3,rho_) / rho_bc )**eos%gamma
-
+              w(i,ix2,ix3,p_)     = p_bc * (w(i,ix2,ix3,rho_) / rho_bc)**eos%gamma
+             ! end if
+              w(i,ix2,ix3,mom(2)) = 0.d0
+              w(i,ix2,ix3,mom(3)) = -omega_frame * r_g * sin(x(i,ix2,ix3,2))   ! radial flow in inertial frame
+              w(i,ix2,ix3,mag(2)) = 0.d0
+              ! B parallel to v in the rotating frame: B_phi = B_r * v_phi / v_r
+              w(i,ix2,ix3,mag(3)) = w(i,ix2,ix3,mag(1)) * w(i,ix2,ix3,mom(3)) / w(i,ix2,ix3,mom(1))
             end do
+!            do i = ixOmin1, ixOmax1-1   ! fill all other ghost cells
+!              r_g = x(i, ix2, ix3, 1)
+!              w(i,ix2,ix3,mag(1)) = br_bc  * (r_ref / r_g)**2
+!              w(i,ix2,ix3,rho_)   = rho_bc * (r_ref / r_g)**2
+!              w(i,ix2,ix3,mom(3)) = -omega_frame * (r_g)*sin(x(i, ix2, ix3, 2))
+!              w(i,ix2,ix3,mag(3)) = -w(i,ix2,ix3,mag(1))*omega_frame * (r_g)&
+!              *sin(x(i, ix2, ix3, 2))/w(i,ix2,ix3,mom(1))
+
+!              ! (A) isothermal:
+!              ! w(i,ix2,ix3,p_) = p_bc * ( w(i,ix2,ix3,rho_) / rho_bc )
+!
+!              ! (B) polytropic:
+!              w(i,ix2,ix3,p_)  =  p_bc * ( w(i,ix2,ix3,rho_) / rho_bc )**eos%gamma
+
+!            end do
 
             ! leave Btheta, Bphi as set by bc_data_set
  
@@ -895,9 +914,9 @@ contains
                                 w(ixOmin1, ix2, ix3, p_) = p_bc/unit_pressure
                                 w(ixOmax1, ix2, ix3, p_) = p_bc/unit_pressure
                             end if
-                        else
-                            w(ixOmax1, ix2, ix3, tracer(1)) = - w(ixOmin1+2, ix2, ix3, tracer(1))
-                            w(ixOmin1, ix2, ix3, tracer(1)) = - w(ixOmin1+3, ix2, ix3, tracer(1))
+                        !else
+                        !    w(ixOmax1, ix2, ix3, tracer(1)) = - w(ixOmin1+2, ix2, ix3, tracer(1))
+                        !    w(ixOmin1, ix2, ix3, tracer(1)) = - w(ixOmin1+3, ix2, ix3, tracer(1))
                         end if
                     end if
                 end do
@@ -1210,7 +1229,8 @@ contains
     end if
 
     if (starting_index(index, 1) == 0 .and. (num_cmes == 0)) then
-      starting_index(index, 1) = max(1,magnetogram_index(index))
+      delta_steps = int(relaxation*24.0d0*60.0d0)      ! cme_insertion is forced to 0 here
+      starting_index(index, 1) = max(1, magnetogram_index(index) - delta_steps)
       cme_index(index,1) = magnetogram_index(index)
     end if
 

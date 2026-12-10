@@ -1,4 +1,4 @@
-11/12/25
+08/12/26
 
 Tinatin Baratashvili
 
@@ -27,14 +27,15 @@ make -j 4
 
 you can run the testcase with
 ```
-mpirun –np 4 ./amrvac -i test_icarus.par
+mpirun -np 4 ./amrvac -i test_icarus.par
 ```
 Note* 4 here is number of CPUs, can be modified depending on the availability of CPUs.
 
 
 # Standard testcase description
 
-I would recommend not modifying this amrvac.par file, instead to work with test_icarus.par file. By default this testcase runs a simulation in low resolution, uniform grid, without AMR, with 5 cone CMEs from the datacube that is already provided. The simulation lasts 24 days and the output is saved after 10 days.
+DO NOT MODIFY/USE AMRVAC.PAR, IT IS FOR AUTOTESTING. START USING TEST_ICARUS.PAR AND MODIFY ACCORDINGLY.
+By default this testcase runs a simulation in low resolution, uniform grid, without AMR, with 5 cone CMEs from the datacube that is already provided. The simulation lasts 24 days and the output is saved after 10 days.
 
 
 
@@ -56,7 +57,6 @@ Icarus-specific parameter list (&icarus_list) in the `.par` file:
 Name | Standard values | Description
 ---|---|---
 `amr_criterion` |`shock`, `tracing` | Default AMR criteria according to Baratashvili et al. 2022
-`cme_flag` |0, 1 | 0 means no CME injection, 1 activates CME injection
 `num_cmes` | >= 0 |Number of CMEs to be injected. num_cmes <= number of CMEs in the input `cme_parameter_file`
 `relaxation` | 14 | Duration is given in days
 `cme_insertion` | 0 | Duration is given in days
@@ -81,8 +81,8 @@ Name | Description
 `stretch_uncentered=.false.` | When uncommented, the grid is stretched radially, when commented it is radially uniform
 `refine_max_level` | The maximum number of refinement levels
 `block_nx1` | 30 if uniform, 6 if radially stretched
-`domain_nx1` | Domain Resolutions: 300 - low, 600 - middle, 1200 - high
-`domain_nx2` | Domain Resolutions: 32 - low, 64 - middle, 126 - high
+`domain_nx1` | Domain Resolutions: 300 (60) - low, 600 (120) - middle, 1200 (240) - high; (IN CASE OF STRETCHED GRID IN BRACKETS)
+`domain_nx2` | Domain Resolutions: 32 - low, 64 - middle, 128 - high
 `domain_nx3` | Domain Resolutions: 96 - low, 192 - middle, 384 - high
 `xprobmin1`  | Lower boundary in solar radii
 `xprobmax1` | Outer boundary in solar radii
@@ -98,7 +98,7 @@ A complete list of parameters can be found [par.md](par.md).
 
 The additional files are uploaded to generate necessary files for Icarus.
 
-- input_boundary_generate.vtk - this python script generates the input VTK file from the standard WSA output file. If you have multiple WSA standard boundary files, it can combine into the timedependent input file. The paths and information should be indicated correctly in the user definition segment of the script.
+- input_boundary_generate_vtk.py - this python script generates the input VTK file from the standard WSA output file. If you have multiple WSA standard boundary files, it can combine into the timedependent input file. The paths and information should be indicated correctly in the user definition segment of the script.
 - convert_output_euhforia_format.py - This python script converts the standard output .csv files which are the satellite to the standard EUHFORIA format with the corresponding satellite names in the filename.
 
 
