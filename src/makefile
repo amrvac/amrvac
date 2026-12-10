@@ -428,6 +428,7 @@ mod_hd_phys.o: mod_timing.mod
 mod_hd_phys.o: mod_usr_methods.mod
 mod_hd_phys.o: mod_variables.mod
 mod_hd_phys.o: mod_viscosity.mod
+mod_hd_roe.o: mod_comm_lib.mod
 mod_hd_roe.o: mod_eos.mod
 mod_hd_roe.o: mod_global_parameters.mod
 mod_hd_roe.o: mod_hd_phys.mod
