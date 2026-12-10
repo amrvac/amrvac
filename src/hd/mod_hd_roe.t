@@ -11,13 +11,15 @@ module mod_hd_roe
   integer :: soundLW_ = -1
   integer :: entropW_ = -1
   integer :: shearW0_ = -1
+  !> number of hydro waves; waves nhydroW_+1 .. nwflux are passive tracer waves
+  integer :: nhydroW_ = -1
 
   public :: hd_roe_init
 
 contains
 
   subroutine hd_roe_init()
-    use mod_global_parameters, only: entropycoef, nw
+    use mod_global_parameters, only: entropycoef, nw, ndir
 
     integer :: iw
 
@@ -27,6 +29,7 @@ contains
        soundLW_ = 2
        entropW_ = 3
        shearW0_ = 3
+       nhydroW_ = 2 + ndir
        nworkroe = 3
 
        phys_average => hd_average
@@ -37,6 +40,7 @@ contains
        soundRW_ = 1
        soundLW_ = 2
        shearW0_ = 2
+       nhydroW_ = 1 + ndir
        nworkroe = 1
 
        phys_average => hd_average_iso
@@ -61,12 +65,17 @@ contains
   !> rho -> rho, m -> v, e -> h
   subroutine hd_average(wL,wR,x,ix^L,idim,wroe,workroe)
     use mod_global_parameters
+    use mod_comm_lib, only: mpistop
     integer, intent(in)             :: ix^L, idim
     double precision, intent(in)    :: wL(ixG^T, nw), wR(ixG^T, nw)
     double precision, intent(inout) :: wroe(ixG^T, nw)
     double precision, intent(inout) :: workroe(ixG^T, nworkroe)
     double precision, intent(in)    :: x(ixG^T, 1:^ND)
-    integer                         :: idir
+    integer                         :: idir, itr
+
+    ! the Roe solver knows the hydro waves plus one passive wave per tracer
+    if (nwflux /= nhydroW_ + hd_n_tracer) &
+         call mpistop("hd Roe (tvd, tvdmu): only tracers can be added to the hydro flux variables")
 
     ! call average2(wL,wR,x,ix^L,idim,wroe,workroe(ixG^T,1),workroe(ixG^T,2))
     workroe(ix^S, 1) = sqrt(wL(ix^S,rho_))
@@ -82,6 +91,12 @@ contains
     do idir = 1, ndir
        wroe(ix^S,mom(idir)) = (wL(ix^S,mom(idir))/wL(ix^S,rho_) * workroe(ix^S, 1)+&
             wR(ix^S,mom(idir))/wR(ix^S,rho_))/(one+workroe(ix^S, 1))
+    end do
+
+    ! Roe-average tracers s (stored as rho*s) like the velocities
+    do itr = 1, hd_n_tracer
+       wroe(ix^S,tracer(itr)) = (wL(ix^S,tracer(itr))/wL(ix^S,rho_) * workroe(ix^S, 1)+&
+            wR(ix^S,tracer(itr))/wR(ix^S,rho_))/(one+workroe(ix^S, 1))
     end do
 
     ! Calculate enthalpyL, then enthalpyR, then Roe-average. Use tmp2 for pressure.
@@ -140,7 +155,7 @@ contains
     use mod_global_parameters
     use mod_tvd
 
-    integer                                             :: ix^L,il,idim,idir
+    integer                                             :: ix^L,il,idim,idir,itr
     double precision, dimension(ixG^T,nw)               :: wL,wR,wroe
     double precision, dimension(ixG^T,ndim), intent(in) :: x
     double precision, dimension(ixG^T)                  :: smalla,a,jump,tmp,tmp2
@@ -178,6 +193,12 @@ contains
     else if (il == entropW_) then
        a(ix^S)=wroe(ix^S,mom(idim))
        jump(ix^S)=-dpperc2(ix^S)+wR(ix^S,rho_)-wL(ix^S,rho_)
+    else if (il > nhydroW_) then
+       ! passive tracer wave: speed v, jump rho*(sR-sL)
+       itr=tracer(il-nhydroW_)
+       a(ix^S)=wroe(ix^S,mom(idim))
+       jump(ix^S)=wroe(ix^S,rho_)*&
+            (wR(ix^S,itr)/wR(ix^S,rho_)-wL(ix^S,itr)/wL(ix^S,rho_))
     else
        !Determine the direction of the shear wave
        idir=il-shearW0_; if(idir>=idim)idir=idir+1
@@ -244,6 +265,16 @@ contains
     double precision, dimension(ixG^T) :: q,rq,csound
     logical                            :: shearwave
 
+    if (il > nhydroW_) then
+       ! passive tracer wave: right eigenvector is the unit vector of its own tracer
+       if (iw == tracer(il-nhydroW_)) then
+          rq(ix^S)=q(ix^S)
+       else
+          rq(ix^S)=zero
+       end if
+       return
+    end if
+
     shearwave=il>shearW0_
     idir=idim
     if(shearwave)then
@@ -298,12 +329,17 @@ contains
     ! Calculate the Roe average of w, assignment of variables:
     ! rho -> rho, m -> v
     use mod_global_parameters
+    use mod_comm_lib, only: mpistop
 
     integer, intent(in)             :: ix^L, idim
     double precision, intent(in)    :: wL(ixG^T, nw), wR(ixG^T, nw)
     double precision, intent(inout) :: wroe(ixG^T, nw)
     double precision, intent(inout) :: workroe(ixG^T, nworkroe)
     double precision, intent(in)    :: x(ixG^T, 1:^ND)
+
+    ! the Roe solver knows the hydro waves plus one passive wave per tracer
+    if (nwflux /= nhydroW_ + hd_n_tracer) &
+         call mpistop("hd Roe (tvd, tvdmu): only tracers can be added to the hydro flux variables")
 
     call average2_iso(wL,wR,x,ix^L,idim,wroe,workroe(ixG^T,1))
 
@@ -316,7 +352,7 @@ contains
 
     use mod_global_parameters
 
-    integer:: ix^L,idim,idir
+    integer:: ix^L,idim,idir,itr
     double precision, dimension(ixG^T,nw):: wL,wR,wroe
     double precision, intent(in)    :: x(ixG^T,1:ndim)
     double precision, dimension(ixG^T):: tmp
@@ -330,6 +366,10 @@ contains
           wroe(ix^S, mom(idir)) =  half * (wL(ix^S,mom(idir))/wL(ix^S,rho_) + &
                wR(ix^S,mom(idir))/wR(ix^S,rho_))
        end do
+       do itr = 1, hd_n_tracer
+          wroe(ix^S, tracer(itr)) = half * (wL(ix^S,tracer(itr))/wL(ix^S,rho_) + &
+               wR(ix^S,tracer(itr))/wR(ix^S,rho_))
+       end do
     case ('roe','default')
        ! Calculate the Roe-average
        wroe(ix^S,rho_)=sqrt(wL(ix^S,rho_)*wR(ix^S,rho_))
@@ -338,6 +378,10 @@ contains
        do idir=1,ndir
           wroe(ix^S,mom(idir))=(wL(ix^S,mom(idir))/wL(ix^S,rho_)*tmp(ix^S)+&
                wR(ix^S,mom(idir))/wR(ix^S,rho_))/(one+tmp(ix^S))
+       end do
+       do itr=1,hd_n_tracer
+          wroe(ix^S,tracer(itr))=(wL(ix^S,tracer(itr))/wL(ix^S,rho_)*tmp(ix^S)+&
+               wR(ix^S,tracer(itr))/wR(ix^S,rho_))/(one+tmp(ix^S))
        end do
     end select
 
@@ -372,7 +416,7 @@ contains
     use mod_global_parameters
     use mod_tvd
 
-    integer:: ix^L,il,idim,idir
+    integer:: ix^L,il,idim,idir,itr
     double precision, dimension(ixG^T,nw):: wL,wR,wroe
     double precision, intent(in)    :: x(ixG^T,1:ndim)
     double precision, dimension(ixG^T)   :: smalla,a,jump,tmp,tmp2
@@ -395,6 +439,12 @@ contains
           jump(ix^S)=half*((one+wroe(ix^S,mom(idim))/csound(ix^S))*&
                (wR(ix^S,rho_)-wL(ix^S,rho_))&
                -(wR(ix^S,mom(idim))-wL(ix^S,mom(idim)))/csound(ix^S))
+       else if (il > nhydroW_) then
+          ! passive tracer wave (conservative jump, as the shear waves here)
+          itr=tracer(il-nhydroW_)
+          a(ix^S)=wroe(ix^S,mom(idim))
+          jump(ix^S)=-wroe(ix^S,itr)*(wR(ix^S,rho_)-wL(ix^S,rho_))&
+               +(wR(ix^S,itr)-wL(ix^S,itr))
        else
           ! Determine direction of shear wave
           idir=il-shearW0_; if(idir>=idim)idir=idir+1
@@ -424,6 +474,12 @@ contains
           jump(ix^S)=half*((wR(ix^S,rho_)-wL(ix^S,rho_))-&
                wroe(ix^S,rho_)/csound(ix^S)*(wR(ix^S,mom(idim))/wR(ix^S,rho_)-&
                wL(ix^S,mom(idim))/wL(ix^S,rho_)))
+       else if (il > nhydroW_) then
+          ! passive tracer wave: speed v, jump rho*(sR-sL)
+          itr=tracer(il-nhydroW_)
+          a(ix^S)=wroe(ix^S,mom(idim))
+          jump(ix^S)=wroe(ix^S,rho_)*(wR(ix^S,itr)/wR(ix^S,rho_)-&
+               wL(ix^S,itr)/wL(ix^S,rho_))
        else
           ! Determine direction of shear wave
           idir=il-shearW0_; if(idir>=idim)idir=idir+1
@@ -491,6 +547,16 @@ contains
     integer::          ix^L,iw,il,idim,idir
     double precision:: wroe(ixG^T,nw)
     double precision, dimension(ixG^T):: q,rq,csound
+
+    if (il > nhydroW_) then
+       ! passive tracer wave: right eigenvector is the unit vector of its own tracer
+       if (iw == tracer(il-nhydroW_)) then
+          rq(ix^S)=q(ix^S)
+       else
+          rq(ix^S)=zero
+       end if
+       return
+    end if
 
     if(iw==rho_)then
        if (il == soundRW_ .or. il == soundLW_) then

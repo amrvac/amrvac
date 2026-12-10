@@ -844,6 +844,7 @@ mod_trace_field.o: mod_usr_methods.mod
 mod_tvd.o: mod_comm_lib.mod
 mod_tvd.o: mod_global_parameters.mod
 mod_tvd.o: mod_limiter.mod
+mod_tvd.o: mod_physics.mod
 mod_tvd.o: mod_physics_roe.mod
 mod_twofl.o: mod_amrvac.mod
 mod_twofl.o: mod_functions_bfield.mod

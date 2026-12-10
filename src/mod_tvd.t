@@ -12,6 +12,7 @@ contains
 
   subroutine tvdlimit(method,qdt,ixI^L,ixO^L,idim^LIM,s,qt,snew,fC,dxs,x)
     use mod_global_parameters
+    use mod_physics, only: phys_handle_small_values
 
     integer, intent(in) :: method
     double precision, intent(in) :: qdt, qt, dxs(ndim)
@@ -32,6 +33,7 @@ contains
        wR(ixIC^S,1:nw)=w(jxIC^S,1:nw)
        call tvdlimit2(method,qdt,ixI^L,ixIC^L,ixO^L,idims,wL,wR,wnew,x,fC,dxs)
     end do
+    if(fix_small_values) call phys_handle_small_values(.false.,wnew,x,ixI^L,ixO^L,'tvdlimit')
     end associate
   end subroutine tvdlimit
 

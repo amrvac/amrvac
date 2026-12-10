@@ -399,7 +399,7 @@ contains
         endif
       end do ! Next idims
     else
-      inv_volume=1.d0/block%dvolume
+      inv_volume=1.d0/block%dvolume(ixO^S)
       do idims= idims^LIM
         hxO^L=ixO^L-kr(idims,^D);
         if(local_timestep) then
