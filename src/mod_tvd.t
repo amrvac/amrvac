@@ -131,6 +131,9 @@ contains
     !-----------------------------------------------------------------------------
 
     typelimiter=type_limiter(block%level)
+    ! Entropy fixes (|a| < smalla): a**2/smalla is evaluated as (a/smalla)*a. The earlier form
+    ! (half/smalla)*a**2 overflows to Inf for denormal smalla (< 2.8d-309) while a**2 underflows
+    ! to 0, giving Inf*0 = NaN (seen in 2D for the waves with speed v, near walls and ahead of shocks).
     if(method==fs_tvdmu)then
        ! In the MUSCL scheme phi=|a|*jump, apply entropy fix to it
        if(typeentropy(il)=='nul'.or.typeentropy(il)=='ratio')then
@@ -139,7 +142,7 @@ contains
           where(abs(adtdxC(ixC^S))>=smallaC(ixC^S))
              phiC(ixC^S)=abs(adtdxC(ixC^S))*jumpC(ixC^S)
           elsewhere
-             phiC(ixC^S)=half*(smallaC(ixC^S)+adtdxC(ixC^S)**2/smallaC(ixC^S))&
+             phiC(ixC^S)=half*(smallaC(ixC^S)+(adtdxC(ixC^S)/smallaC(ixC^S))*adtdxC(ixC^S))&
                   *jumpC(ixC^S)
           endwhere
        endif
@@ -156,7 +159,7 @@ contains
              phiC(ixIC^S)=abs(adtdxC(ixIC^S))-adtdxC(ixIC^S)**2
           elsewhere
              phiC(ixIC^S)=half*smallaC(ixIC^S)+&
-                  (half/smallaC(ixIC^S)-one)*adtdxC(ixIC^S)**2
+                  half*(adtdxC(ixIC^S)/smallaC(ixIC^S))*adtdxC(ixIC^S)-adtdxC(ixIC^S)**2
           endwhere
        endif
     else
@@ -168,7 +171,7 @@ contains
              phiC(ixIC^S)=abs(adtdxC(ixIC^S))
           elsewhere
              phiC(ixIC^S)=half*smallaC(ixIC^S)+&
-                  half/smallaC(ixIC^S)*adtdxC(ixIC^S)**2
+                  half*(adtdxC(ixIC^S)/smallaC(ixIC^S))*adtdxC(ixIC^S)
           endwhere
        endif
     endif
@@ -226,8 +229,8 @@ contains
                   abs(tmp(ixC^S))*jumpC(ixC^S)
           elsewhere
              phiC(ixC^S)=-phiC(ixC^S)*(ljumpC(jxC^S)+ljumpC(ixC^S))+&
-                  (half*smallaC(ixC^S)+half/smallaC(ixC^S)*&
-                  tmp(ixC^S)**2)*jumpC(ixC^S)
+                  (half*smallaC(ixC^S)+half*(tmp(ixC^S)/smallaC(ixC^S))*&
+                  tmp(ixC^S))*jumpC(ixC^S)
           endwhere
        endif
     case('harten')
@@ -253,7 +256,7 @@ contains
                   abs(tmp(ixC^S))
           elsewhere
              phiC(ixC^S)=-ljumpC(jxC^S)-ljumpC(ixC^S)+jumpC(ixC^S)*&
-                  (half*smallaC(ixC^S)+half/smallaC(ixC^S)*tmp(ixC^S)**2)
+                  (half*smallaC(ixC^S)+half*(tmp(ixC^S)/smallaC(ixC^S))*tmp(ixC^S))
           endwhere
        endif
        !extra -(a*lambda)**2*delta
