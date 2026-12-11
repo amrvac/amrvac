@@ -6744,7 +6744,8 @@ contains
         ^C&w(ix^D,m^C_)=w(ix^D,m^C_)-qdt*(wCT(ix^D,b^C_)+block%B0(ix^D,^C,0))*divb(ix^D)\
         if (total_energy) then
           ! e = e - qdt (v . b) * div b
-          w(ix^D,e_)=w(ix^D,e_)-qdt*(^C&wCT(ix^D,m^C_)*(wCT(ix^D,b^C_)+block%B0(ix^D,^C,0))+)*divb(ix^D)
+          ! e holds no B0 . b, so the B0 part of v . B drops out
+          w(ix^D,e_)=w(ix^D,e_)-qdt*(^C&wCT(ix^D,m^C_)*wCT(ix^D,b^C_)+)*divb(ix^D)
         end if
      {end do\}
     else
