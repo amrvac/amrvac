@@ -77,8 +77,6 @@
   mt_output_file = 'output/benchmark/theta_const_amr_l3_rstretch.vtu'
   mt_vtk_detail = 'minimal'
   mt_trace_integrator = 'rk45_spherical'
-  mt_step_control = 'cell_fraction'
-  mt_step_fraction = 4.0d0
   mt_max_steps = -1
   mt_b_min = 1.d-8
   mt_n1 = 512

@@ -4,7 +4,7 @@ module mod_magnetic_topology
   use mod_global_parameters, only: ndim,npe,slab_uniform, &
        xprobmin1,xprobmax1,global_time,ps,iwstart,nwgc,par_files
   {^IFTHREED
-  use mod_global_parameters, only: xprobmin2,xprobmax2,xprobmin3,xprobmax3
+  use mod_global_parameters, only: xprobmin2,xprobmax2,xprobmin3,xprobmax3,domain_nx1,domain_nx2,domain_nx3
   }
   use mod_comm_lib, only: mpistop
   use mod_geometry, only: geo_coordinate => coordinate, &
@@ -30,8 +30,10 @@ module mod_magnetic_topology
        trace_spherical_profile_report, &
        trace_cartesian_global_min_cell_size, &
        trace_spherical_global_min_cell_size, &
-       trace_set_step_control, &
-       trace_set_integrator, &
+       trace_set_step_control,trace_step_control_id,trace_domain_step_bound, &
+       trace_step_control_fixed,trace_step_control_cell_fraction, &
+       trace_step_control_global_cell_fraction,trace_step_control_domain_fraction, &
+       trace_set_integrator,trace_default_rk45_rtol,trace_default_rk45_tangent_rtol, &
        trace_debug_cartesian_rk45_tangent_q0_multi, &
        trace_rk2_stats_set_enabled, &
        trace_rk2_stats_reset, &
@@ -76,18 +78,20 @@ module mod_magnetic_topology
   character(len=mt_task_name_len) :: mt_seed_surface = ''
   character(len=mt_task_name_len) :: mt_seed_layout = 'endpoint'
   character(len=mt_task_name_len) :: mt_vtk_detail = 'minimal'
-  character(len=mt_task_name_len) :: mt_step_control = 'global_cell_fraction'
+  character(len=mt_task_name_len) :: mt_step_control = ''
+  integer :: mt_step_mode=trace_step_control_global_cell_fraction
+  double precision :: mt_domain_fraction=mt_unset_real
   character(len=mt_task_name_len) :: mt_trace_integrator = 'rk2'
   double precision :: mt_dL = -1.d0
   double precision :: mt_step_fraction = 0.25d0
   double precision :: mt_dL_min = 0.d0
   double precision :: mt_rk45_atol = 1.d-8
-  double precision :: mt_rk45_rtol = 1.d-6
+  double precision :: mt_rk45_rtol = trace_default_rk45_rtol
   double precision :: mt_rk45_safety = 0.9d0
   double precision :: mt_rk45_min_shrink = 0.2d0
   double precision :: mt_rk45_max_grow = 5.d0
   double precision :: mt_rk45_tangent_floor = 1.d0
-  double precision :: mt_rk45_tangent_rtol = 2.d-5
+  double precision :: mt_rk45_tangent_rtol = trace_default_rk45_tangent_rtol
   integer :: mt_max_steps = -1
   double precision :: mt_max_steps_factor = 2.d0
   double precision :: mt_b_min = -1.d0
@@ -200,7 +204,7 @@ contains
          mt_output_prefix,mt_seed_file,mt_vtk_detail, &
          mt_seed_surface,mt_seed_layout,mt_seed_coord, &
          mt_seed_theta0,mt_seed_phi0,mt_seed_alpha, &
-         mt_step_control,mt_dL,mt_step_fraction,mt_dL_min, &
+         mt_step_control,mt_dL,mt_step_fraction,mt_domain_fraction,mt_dL_min, &
          mt_trace_integrator,mt_rk45_atol,mt_rk45_rtol, &
          mt_rk45_safety,mt_rk45_min_shrink,mt_rk45_max_grow, &
          mt_rk45_tangent_floor,mt_rk45_tangent_rtol, &
@@ -221,6 +225,14 @@ contains
       read(unitpar,magnetic_topology_list,end=111)
 111   close(unitpar)
     enddo
+    if (mt_step_control=='') then
+      if (mt_lowercase(mt_trace_integrator)=='rk2') then
+        mt_step_control='global_cell_fraction'
+      else
+        mt_step_control='domain_fraction'
+      endif
+    endif
+    mt_step_mode=trace_step_control_id(mt_step_control)
     mt_params_loaded=.true.
   end subroutine mt_params_read
 
@@ -238,6 +250,9 @@ contains
     call getbc(global_time,0.d0,ps,iwstart,nwgc)
 
     mode=mt_lowercase(trim(mt_mode))
+    if (mt_domain_fraction==mt_unset_real) then
+      mt_domain_fraction=merge(0.25d0,0.0625d0,geo_coordinate==geo_spherical)
+    endif
     call mt_validate_common_params(mode)
     call mt_validate_trace_integrator(mode)
     call mt_apply_trace_step_control()
@@ -294,18 +309,19 @@ contains
     mt_seed_surface=''
     mt_seed_layout='endpoint'
     mt_vtk_detail='minimal'
-    mt_step_control='global_cell_fraction'
+    mt_step_control=''
     mt_trace_integrator='rk2'
     mt_dL=-1.d0
+    mt_domain_fraction=mt_unset_real
     mt_step_fraction=0.25d0
     mt_dL_min=0.d0
     mt_rk45_atol=1.d-8
-    mt_rk45_rtol=1.d-6
+    mt_rk45_rtol=trace_default_rk45_rtol
     mt_rk45_safety=0.9d0
     mt_rk45_min_shrink=0.2d0
     mt_rk45_max_grow=5.d0
     mt_rk45_tangent_floor=1.d0
-    mt_rk45_tangent_rtol=2.d-5
+    mt_rk45_tangent_rtol=trace_default_rk45_tangent_rtol
     mt_max_steps=-1
     mt_max_steps_factor=2.d0
     mt_b_min=-1.d0
@@ -437,12 +453,12 @@ contains
         len_trim(mt_output_prefix)==0) then
       call mpistop('mt_run_topology_task requires mt_output_file or mt_output_prefix')
     endif
-    select case (mt_lowercase(trim(mt_step_control)))
-    case ('fixed')
+    select case (mt_step_mode)
+    case (trace_step_control_fixed)
       if (mt_dL<=0.d0) then
         call mpistop('mt_step_control=fixed requires mt_dL > 0')
       endif
-    case ('cell_fraction')
+    case (trace_step_control_cell_fraction)
       select case (geo_coordinate)
       case (geo_cartesian,geo_cartesian_stretched)
       case (geo_spherical)
@@ -464,7 +480,7 @@ contains
       if (mt_dL_min<0.d0) then
         call mpistop('mt_step_control=cell_fraction requires mt_dL_min >= 0')
       endif
-    case ('global_cell_fraction')
+    case (trace_step_control_global_cell_fraction)
       if (mt_step_fraction<=0.d0) then
         call mpistop('mt_step_control=global_cell_fraction requires '// &
              'mt_step_fraction > 0')
@@ -472,9 +488,15 @@ contains
       if (mt_dL_min<0.d0) then
         call mpistop('mt_step_control=global_cell_fraction requires mt_dL_min >= 0')
       endif
+    case (trace_step_control_domain_fraction)
+      if (.not.ieee_is_finite(mt_domain_fraction)) call mpistop('mt_domain_fraction must be finite')
+      if (mt_domain_fraction<=0.d0) then
+        call mpistop('mt_domain_fraction must be positive')
+      endif
+      if (mt_dL_min<0.d0) call mpistop('mt_dL_min must be nonnegative')
     case default
       call mpistop('mt_run_topology_task requires mt_step_control=fixed '// &
-           'or cell_fraction/global_cell_fraction')
+           'or cell_fraction/global_cell_fraction/domain_fraction')
     end select
     if (mt_max_steps<=0 .and. mt_max_steps_factor<=0.d0) then
       call mpistop('mt_max_steps auto requires mt_max_steps_factor > 0')
@@ -634,13 +656,11 @@ contains
   end subroutine mt_validate_trace_integrator
 
   subroutine mt_apply_trace_step_control()
-    character(len=mt_task_name_len) :: step_mode
     double precision :: hmin,dL_eff,dL_cap
     integer :: status
 
-    step_mode=mt_lowercase(trim(mt_step_control))
-    select case (trim(step_mode))
-    case ('cell_fraction')
+    select case (mt_step_mode)
+    case (trace_step_control_cell_fraction)
       if ((geo_coordinate==geo_cartesian .or. &
            geo_coordinate==geo_cartesian_stretched .or. &
            geo_coordinate==geo_spherical) .and. mt_dL<=0.d0) then
@@ -660,8 +680,16 @@ contains
              mt_step_fraction,', mt_dL_cap=',mt_dL, &
              ', mt_dL_min=',mt_dL_min
       endif
-      call trace_set_step_control('cell_fraction',mt_step_fraction,mt_dL_min)
-    case ('global_cell_fraction')
+      call trace_set_step_control(trace_step_control_cell_fraction,mt_step_fraction,mt_dL_min)
+    case (trace_step_control_domain_fraction)
+      dL_cap=trace_domain_step_bound(mt_domain_fraction)
+      if (dL_cap<=0.d0) call mpistop('could not determine domain_fraction step bound')
+      if (mt_dL>0.d0) dL_cap=min(dL_cap,mt_dL)
+      mt_dL=dL_cap
+      call trace_set_step_control(mt_step_mode,mt_domain_fraction,mt_dL_min)
+      write(*,'(a,es16.8,a,es16.8)') 'mt_step_control=domain_fraction: fraction=', &
+           mt_domain_fraction,', global upper bound=',mt_dL
+    case (trace_step_control_global_cell_fraction)
       select case (geo_coordinate)
       case (geo_cartesian,geo_cartesian_stretched)
         call trace_cartesian_global_min_cell_size(hmin,status)
@@ -697,14 +725,13 @@ contains
              ', mt_step_fraction=',mt_step_fraction,', effective_mt_dL=',dL_eff
       endif
       mt_dL=dL_eff
-      call trace_set_step_control('fixed',mt_step_fraction,mt_dL_min)
+      call trace_set_step_control(trace_step_control_fixed,mt_step_fraction,mt_dL_min)
     case default
-      call trace_set_step_control('fixed',mt_step_fraction,mt_dL_min)
+      call trace_set_step_control(trace_step_control_fixed,mt_step_fraction,mt_dL_min)
     end select
   end subroutine mt_apply_trace_step_control
 
   subroutine mt_apply_auto_max_steps()
-    character(len=mt_task_name_len) :: step_mode
     double precision :: hmin,step_est,Ldiag,nsteps_real
     integer :: status
 
@@ -715,11 +742,11 @@ contains
       call mpistop('mt_max_steps auto could not determine domain diagonal')
     endif
 
-    step_mode=mt_lowercase(trim(mt_step_control))
-    select case (trim(step_mode))
-    case ('fixed')
+    select case (mt_step_mode)
+    case (trace_step_control_fixed)
       step_est=mt_dL
-    case ('cell_fraction','global_cell_fraction')
+    case (trace_step_control_cell_fraction,trace_step_control_global_cell_fraction, &
+          trace_step_control_domain_fraction)
       select case (geo_coordinate)
       case (geo_cartesian,geo_cartesian_stretched)
         call trace_cartesian_global_min_cell_size(hmin,status)
@@ -732,7 +759,15 @@ contains
       if (status/=trace_status_active .or. hmin<=0.d0) then
         call mpistop('mt_max_steps auto could not determine h_global_min')
       endif
-      step_est=mt_step_fraction*hmin
+      if (mt_step_mode==trace_step_control_domain_fraction) then
+        ! Adaptive steps can be much smaller than the loose domain cap.
+        step_est=hmin
+        {^IFTHREED
+        step_est=hmin*min(1.d0,mt_domain_fraction*min(domain_nx1,domain_nx2,domain_nx3))
+        }
+      else
+        step_est=mt_step_fraction*hmin
+      endif
       if (mt_dL>0.d0) step_est=min(step_est,mt_dL)
     case default
       step_est=mt_dL

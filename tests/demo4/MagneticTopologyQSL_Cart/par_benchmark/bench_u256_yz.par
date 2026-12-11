@@ -1,5 +1,5 @@
 ! Parallel-scaling benchmark: uniform 256x192x256 snapshot, central yz plane.
-! Uses the standard Cartesian RK45 showcase settings and 512x512 seeds.
+! Uses the Cartesian RK45 defaults and 512x512 seeds.
 &filelist
   convert=.true.
   firstprocess=.false.
@@ -64,11 +64,6 @@
   mt_vtk_detail = 'minimal'
   mt_output_file = 'output/benchmark/yz_u256.vti'
   mt_trace_integrator = 'rk45_cartesian'
-  mt_step_control = 'cell_fraction'
-  mt_step_fraction = 4.0d0
-  mt_rk45_atol = 1.d-8
-  mt_rk45_rtol = 1.d-4
-  mt_rk45_tangent_rtol = 1.d-3
   mt_max_steps = -1
   mt_b_min = 1.d-8
   mt_compute_length = .true.

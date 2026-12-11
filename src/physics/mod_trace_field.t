@@ -55,7 +55,12 @@ module mod_trace_field
   public :: trace_spherical_curl_cache_clear
   public :: trace_cartesian_global_min_cell_size
   public :: trace_spherical_global_min_cell_size
-  public :: trace_set_step_control
+  public :: trace_set_step_control,trace_step_control_id,trace_domain_step_bound
+  private :: trace_domain_intervals,trace_rk45_initial_step
+  private :: trace_set_step_control_name,trace_set_step_control_id,trace_domain_step
+  interface trace_set_step_control
+    module procedure trace_set_step_control_name,trace_set_step_control_id
+  end interface
   public :: trace_set_integrator
   public :: trace_rk2_stats_set_enabled
   public :: trace_rk2_stats_reset
@@ -169,8 +174,9 @@ module mod_trace_field
   private :: get_K_spherical_ctx
   private :: trace_spherical_interp_ctx_fill
   private :: trace_spherical_interp_ctx_load_Bcorners
+  private :: trace_axis_interval
   private :: trace_interp_weights_block,trace_interp_index_3d
-  private :: trace_interp_weights_block_near,trace_interp_index_3d_near
+  private :: trace_interp_weights_block_near
   private :: trace_spherical_local_cell_widths
   private :: trace_spherical_profile_add_count
   private :: trace_spherical_profile_add_time
@@ -221,8 +227,11 @@ module mod_trace_field
        trace_spherical_curl_cache(:)
   logical, private :: trace_spherical_curl_cache_ready=.false.
 
-  integer, parameter, private :: trace_step_control_fixed=0
-  integer, parameter, private :: trace_step_control_cell_fraction=1
+  integer, parameter, public :: trace_step_control_fixed=0
+  integer, parameter, public :: trace_step_control_cell_fraction=1
+  integer, parameter, public :: trace_step_control_domain_fraction=2
+  integer, parameter, public :: trace_step_control_global_cell_fraction=3
+  integer, parameter, public :: trace_step_control_invalid=-1
   integer, private :: trace_step_control_mode=trace_step_control_fixed
   double precision, private :: trace_step_fraction=0.1d0
   double precision, private :: trace_step_min=0.d0
@@ -239,13 +248,15 @@ module mod_trace_field
   integer, parameter, private :: trace_rk45_reject_boundary=4
   integer, parameter, private :: trace_rk45_reject_tangent_error=5
   integer, private :: trace_integrator_mode=trace_integrator_rk2
+  double precision, parameter, public :: trace_default_rk45_rtol=3.d-5
+  double precision, parameter, public :: trace_default_rk45_tangent_rtol=3.d-4
   double precision, private :: trace_rk45_atol=1.d-8
-  double precision, private :: trace_rk45_rtol=1.d-6
+  double precision, private :: trace_rk45_rtol=trace_default_rk45_rtol
   double precision, private :: trace_rk45_safety=0.9d0
   double precision, private :: trace_rk45_min_shrink=0.2d0
   double precision, private :: trace_rk45_max_grow=5.d0
   double precision, private :: trace_rk45_tangent_floor=1.d0
-  double precision, private :: trace_rk45_tangent_rtol=2.d-5
+  double precision, private :: trace_rk45_tangent_rtol=trace_default_rk45_tangent_rtol
   logical, private :: trace_rk2_stats_enabled=.false.
   integer(kind=8), private :: trace_rk2_directions=0_8
   integer(kind=8), private :: trace_rk2_completed_directions=0_8
@@ -497,30 +508,41 @@ module mod_trace_field
 
 contains
 
-  subroutine trace_set_step_control(mode,step_fraction,step_min)
+  integer function trace_step_control_id(mode) result(id)
     character(len=*), intent(in) :: mode
-    double precision, intent(in) :: step_fraction,step_min
-
-    character(len=len(mode)) :: mode_lc
+    character(len=len(mode)) :: name
     integer :: i,code
 
-    mode_lc=mode
-    do i=1,len(mode_lc)
-      code=iachar(mode_lc(i:i))
-      if (code>=iachar('A') .and. code<=iachar('Z')) then
-        mode_lc(i:i)=achar(code+iachar('a')-iachar('A'))
-      endif
+    name=mode
+    do i=1,len_trim(name)
+      code=iachar(name(i:i))
+      if (code>=iachar('A') .and. code<=iachar('Z')) name(i:i)=achar(code+32)
     enddo
+    id=trace_step_control_invalid
+    if (name=='fixed') id=trace_step_control_fixed
+    if (name=='cell_fraction') id=trace_step_control_cell_fraction
+    if (name=='domain_fraction') id=trace_step_control_domain_fraction
+    if (name=='global_cell_fraction') id=trace_step_control_global_cell_fraction
+  end function trace_step_control_id
 
-    select case (trim(mode_lc))
-    case ('cell_fraction')
-      trace_step_control_mode=trace_step_control_cell_fraction
+  subroutine trace_set_step_control_name(mode,step_fraction,step_min)
+    character(len=*), intent(in) :: mode
+    double precision, intent(in) :: step_fraction,step_min
+    call trace_set_step_control_id(trace_step_control_id(mode),step_fraction,step_min)
+  end subroutine trace_set_step_control_name
+
+  subroutine trace_set_step_control_id(mode,step_fraction,step_min)
+    integer, intent(in) :: mode
+    double precision, intent(in) :: step_fraction,step_min
+    select case (mode)
+    case (trace_step_control_cell_fraction,trace_step_control_domain_fraction)
+      trace_step_control_mode=mode
     case default
       trace_step_control_mode=trace_step_control_fixed
     end select
     trace_step_fraction=step_fraction
     trace_step_min=max(zero,step_min)
-  end subroutine trace_set_step_control
+  end subroutine trace_set_step_control_id
 
   subroutine trace_set_integrator(mode,atol,rtol,safety,min_shrink, &
        max_grow,tangent_floor,tangent_rtol)
@@ -2072,6 +2094,22 @@ contains
     endif
   end subroutine trace_tangent_state_advance_in_grid_rk45_cartesian
 
+  subroutine trace_rk45_initial_step(suggested,hmax,hcell,h,hfloor)
+    double precision, intent(in) :: suggested,hmax,hcell
+    double precision, intent(out) :: h,hfloor
+
+    h=suggested
+    hfloor=max(trace_step_min,100.d0*epsilon(one)*max(one,hmax))
+    if (trace_step_control_mode==trace_step_control_domain_fraction) then
+      ! The domain cap can be much longer than a sensible first trial.
+      if (h<=zero) h=min(hcell,hmax)
+      hfloor=min(hfloor,hmax)
+    else if (h<=zero) then
+      h=hmax
+    endif
+    h=max(hfloor,min(h,hmax))
+  end subroutine trace_rk45_initial_step
+
   subroutine trace_tangent_rk45_cartesian_step(state,dL,threshold,status)
     type(trace_tangent_state), intent(inout) :: state
     double precision, intent(in) :: dL,threshold
@@ -2128,25 +2166,25 @@ contains
     uold=state%u
     vold=state%v
     ^D&dxb^D=rnode(rpdx^D_,state%igrid);
-    hmax=abs(trace_effective_step(xold,dL,state%igrid,dxb^D))
+    call trace_tangent_rhs_cartesian_located(xold,uold,vold, &
+         state%igrid,threshold,kx1,ku1,kv1,igrid1,status)
+    if (status/=trace_status_active) return
+    if (trace_step_control_mode==trace_step_control_domain_fraction) then
+      call trace_domain_step(xold,igrid1,kx1,dL,hmax,hcell,status)
+      if (status/=trace_status_active) return
+    else
+      hmax=abs(trace_effective_step(xold,dL,state%igrid,dxb^D))
+    endif
     if (hmax<=zero) then
       status=trace_status_invalid_input
       return
     endif
-    h=state%rk45_h
-    if (h<=zero) h=hmax
-    h=min(h,hmax)
-    hfloor=max(trace_step_min,100.d0*epsilon(one)*max(one,hmax))
-    h=max(h,hfloor)
+    call trace_rk45_initial_step(state%rk45_h,hmax,hcell,h,hfloor)
 
     do iter=1,100
       h=max(hfloor,min(h,hmax))
       hsigned=h
       if (state%direction<0) hsigned=-h
-
-      call trace_tangent_rhs_cartesian_located(xold,uold,vold, &
-           state%igrid,threshold,kx1,ku1,kv1,igrid1,status)
-      if (status/=trace_status_active) return
 
       x2=xold+hsigned*b21*kx1
       u2=uold+hsigned*b21*ku1
@@ -2515,6 +2553,8 @@ contains
     double precision, intent(in) :: dL,threshold
     integer, intent(out) :: status
 
+    ! Cash-Karp stage times for boundary truncation.
+    double precision, parameter :: a3=3.d0/10.d0,a4=3.d0/5.d0,a6=7.d0/8.d0
     double precision, parameter :: b21=1.d0/5.d0
     double precision, parameter :: b31=3.d0/40.d0,b32=9.d0/40.d0
     double precision, parameter :: b41=3.d0/10.d0,b42=-9.d0/10.d0, &
@@ -2561,6 +2601,7 @@ contains
     double precision :: domain_min(ndim),domain_max(ndim)
     type(trace_sph_interp_ctx) :: ctx1,ctx2,ctx3,ctx4,ctx5,ctx6
     integer :: igrid1,igrid2,igrid3,igrid4,igrid5,igrid6
+    integer, parameter :: max_attempts=100
     integer :: iter,point_domain,ctx_status,reject_reason,twist_status
     logical :: boundary_finished,pos_ok,tan_ok
 
@@ -2585,34 +2626,34 @@ contains
       status=ctx_status
       return
     endif
-    hmax=abs(trace_spherical_effective_step_ctx(dL,ctx1))
-    hcell=ctx1%h_local
+    if (state%has_extra) then
+      call trace_tangent_rhs(xold,uold,vold,ctx1%igrid,threshold,kx1, &
+           ku1,kv1,status,pold,qold,kp1,kq1,sph_ctx=ctx1)
+    else
+      call trace_tangent_rhs(xold,uold,vold,ctx1%igrid,threshold,kx1, &
+           ku1,kv1,status,sph_ctx=ctx1)
+    endif
+    if (status/=trace_status_active) return
+    igrid1=ctx1%igrid
+    if (trace_step_control_mode==trace_step_control_domain_fraction) then
+      call trace_domain_step(xold,igrid1,kx1,dL,hmax,hcell,status,ctx1)
+      if (status/=trace_status_active) return
+    else
+      hmax=abs(trace_spherical_effective_step_ctx(dL,ctx1))
+      hcell=ctx1%h_local
+    endif
     if (hmax<=zero) then
       status=trace_status_invalid_input
       return
     endif
-    h=state%rk45_h
-    if (h<=zero) h=hmax
-    h=min(h,hmax)
-    hfloor=max(trace_step_min,100.d0*epsilon(one)*max(one,hmax))
-    h=max(h,hfloor)
+    call trace_rk45_initial_step(state%rk45_h,hmax,hcell,h,hfloor)
     ^D&domain_min(^D)=xprobmin^D;
     ^D&domain_max(^D)=xprobmax^D;
 
-    do iter=1,100
+    do iter=1,max_attempts
       h=max(hfloor,min(h,hmax))
       hsigned=h
       if (state%direction<0) hsigned=-h
-
-      if (state%has_extra) then
-        call trace_tangent_rhs(xold,uold,vold,ctx1%igrid,threshold,kx1, &
-             ku1,kv1,status,pold,qold,kp1,kq1,sph_ctx=ctx1)
-      else
-        call trace_tangent_rhs(xold,uold,vold,ctx1%igrid,threshold,kx1, &
-             ku1,kv1,status,sph_ctx=ctx1)
-      endif
-      if (status/=trace_status_active) return
-      igrid1=ctx1%igrid
 
       x2=xold+hsigned*b21*kx1
       u2=uold+hsigned*b21*ku1
@@ -2625,7 +2666,7 @@ contains
            state%sph_cache,ctx2,ctx_status)
       if (ctx_status/=trace_status_active) then
         call trace_tangent_rk45_spherical_finish_boundary(state,xold,uold, &
-             vold,x2,hsigned*merge(0.2d0,one,trace_periodic_phi()),threshold,kx1,ku1,kv1,status, &
+             vold,x2,hsigned*b21,threshold,kx1,ku1,kv1,status, &
              boundary_finished,pold,qold,kp1,kq1)
         if (boundary_finished) return
         reject_reason=trace_rk45_reject_stage_failure
@@ -2658,7 +2699,7 @@ contains
            state%sph_cache,ctx3,ctx_status)
       if (ctx_status/=trace_status_active) then
         call trace_tangent_rk45_spherical_finish_boundary(state,xold,uold, &
-             vold,x3,hsigned*merge(0.3d0,one,trace_periodic_phi()),threshold,kx1,ku1,kv1,status, &
+             vold,x3,hsigned*a3,threshold,kx1,ku1,kv1,status, &
              boundary_finished,pold,qold,kp1,kq1)
         if (boundary_finished) return
         reject_reason=trace_rk45_reject_stage_failure
@@ -2691,7 +2732,7 @@ contains
            state%sph_cache,ctx4,ctx_status)
       if (ctx_status/=trace_status_active) then
         call trace_tangent_rk45_spherical_finish_boundary(state,xold,uold, &
-             vold,x4,hsigned*merge(0.6d0,one,trace_periodic_phi()),threshold,kx1,ku1,kv1,status, &
+             vold,x4,hsigned*a4,threshold,kx1,ku1,kv1,status, &
              boundary_finished,pold,qold,kp1,kq1)
         if (boundary_finished) return
         reject_reason=trace_rk45_reject_stage_failure
@@ -2757,7 +2798,7 @@ contains
            state%sph_cache,ctx6,ctx_status)
       if (ctx_status/=trace_status_active) then
         call trace_tangent_rk45_spherical_finish_boundary(state,xold,uold, &
-             vold,x6,hsigned*merge(0.875d0,one,trace_periodic_phi()),threshold,kx1,ku1,kv1,status, &
+             vold,x6,hsigned*a6,threshold,kx1,ku1,kv1,status, &
              boundary_finished,pold,qold,kp1,kq1)
         if (boundary_finished) return
         reject_reason=trace_rk45_reject_stage_failure
@@ -2806,8 +2847,9 @@ contains
         if (boundary_finished) return
         call trace_rk45_stats_note_attempt(.false.,.false.,h, &
              trace_rk45_reject_boundary)
-        status=trace_status_out_of_domain
-        return
+        if (h<=hfloor*(one+epsilon(one)) .or. iter==max_attempts) return
+        h=max(hfloor,half*h)
+        cycle
       endif
 
       err=zero
@@ -2848,15 +2890,24 @@ contains
           twist_status=trace_status_active
           call trace_twist_density_at_point(xold,ctx1%igrid,threshold,tw1, &
                twist_status,sph_cache=ctx1)
-          if (twist_status==trace_status_active) &
-               call trace_twist_density_at_point(x3,ctx3%igrid,threshold, &
+          if (twist_status==trace_status_active) then
+            call trace_twist_density_at_point(x3,ctx3%igrid,threshold, &
                tw3,twist_status,sph_cache=ctx3)
-          if (twist_status==trace_status_active) &
-               call trace_twist_density_at_point(x4,ctx4%igrid,threshold, &
-               tw4,twist_status,sph_cache=ctx4)
-          if (twist_status==trace_status_active) &
-               call trace_twist_density_at_point(x6,ctx6%igrid,threshold, &
-               tw6,twist_status,sph_cache=ctx6)
+            if (twist_status==trace_status_active) &
+                 call trace_twist_density_at_point(x4,ctx4%igrid,threshold, &
+                 tw4,twist_status,sph_cache=ctx4)
+            if (twist_status==trace_status_active) &
+                 call trace_twist_density_at_point(x6,ctx6%igrid,threshold, &
+                 tw6,twist_status,sph_cache=ctx6)
+            ! A smaller step can move these samples into a valid stencil.
+            if (twist_status==trace_status_bad_curl_stencil .and. &
+                 h>hfloor*(one+epsilon(one)) .and. iter<max_attempts) then
+              call trace_rk45_stats_note_attempt(.false.,.false.,h, &
+                   trace_rk45_reject_stage_failure)
+              h=max(hfloor,half*h)
+              cycle
+            endif
+          endif
           if (twist_status==trace_status_active) then
             twist_increment=h*(c1*tw1+c3*tw3+c4*tw4+c6*tw6)
             state%twist=state%twist+twist_increment
@@ -2928,10 +2979,12 @@ contains
     double precision :: xhit(ndim),utrial(ndim),vtrial(ndim)
     double precision :: ptrial(ndim),qtrial(ndim)
     double precision :: xtrial(ndim),partial_length,h_partial,alpha_hit
+    integer :: face_id
     logical :: hit_ok
 
     finished=.false.
-    call trace_intersect_domain(xold,xstage,xhit,hit_ok,state%face_id, &
+    status=trace_status_out_of_domain
+    call trace_intersect_domain(xold,xstage,xhit,hit_ok,face_id, &
          alpha_hit)
     if (.not.hit_ok) return
 
@@ -2952,6 +3005,8 @@ contains
              h_partial,threshold,kx1,ku1,kv1,xtrial,utrial,vtrial,status, &
              sph_cache=state%sph_cache)
       endif
+      ! A midpoint outside the domain does not complete the boundary step.
+      if (status==trace_status_boundary) status=trace_status_out_of_domain
       if (status/=trace_status_active) return
       call trace_tangent_accumulate_twist(state,xhit,partial_length, &
            threshold)
@@ -2981,6 +3036,7 @@ contains
     call trace_normalize_position(state%x)
     state%endpoint=xhit
     call trace_normalize_position(state%endpoint)
+    state%face_id=face_id
     state%status=trace_status_boundary
     state%active=.false.
     state%complete=.true.
@@ -3003,7 +3059,7 @@ contains
     logical, intent(in), optional :: short_boundary
 
     integer, parameter :: max_bisect=50
-    double precision :: h,h_partial,partial_length,alpha_hit
+    double precision :: hcell,h,h_partial,partial_length,alpha_hit
     double precision :: h_abs_low,h_abs_high,h_abs_mid,h_abs_final,hsign
     double precision :: xprobe(ndim),xtrial(ndim),utrial(ndim),vtrial(ndim)
     double precision :: ptrial(ndim),qtrial(ndim)
@@ -3035,13 +3091,6 @@ contains
         call trace_spherical_interp_ctx_build_cached(xold,state%igrid, &
              state%sph_cache,ctx_old,ctx_status)
       endif
-      if (ctx_status==trace_status_active) then
-        h=trace_spherical_effective_step_ctx(dL,ctx_old)
-      else
-        h=trace_effective_step(xold,dL,state%igrid,dxb^D)
-      endif
-      if (state%direction<0) h=-h
-
       if (state%has_extra) then
         if (ctx_status==trace_status_active) then
           call trace_tangent_rhs(xold,uold,vold,state%igrid,threshold,kx1, &
@@ -3058,6 +3107,20 @@ contains
           call trace_tangent_rhs(xold,uold,vold,state%igrid,threshold,kx1, &
                ku1,kv1,state%status)
         endif
+      endif
+      if (state%status==trace_status_active) then
+        if (trace_step_control_mode==trace_step_control_domain_fraction) then
+          if (ctx_status==trace_status_active) then
+            call trace_domain_step(xold,state%igrid,kx1,dL,h,hcell,state%status,ctx_old)
+          else
+            call trace_domain_step(xold,state%igrid,kx1,dL,h,hcell,state%status)
+          endif
+        else if (ctx_status==trace_status_active) then
+          h=trace_spherical_effective_step_ctx(dL,ctx_old)
+        else
+          h=trace_effective_step(xold,dL,state%igrid,dxb^D)
+        endif
+        if (state%direction<0) h=-h
       endif
       if (state%status/=trace_status_active) then
         state%active=.false.
@@ -4899,6 +4962,13 @@ contains
     endif
 
     {^IFTHREED
+    ! The curl cache fills the interior and just one halo layer.
+    if (any(ctx%ixbl<[ixMlo1,ixMlo2,ixMlo3]-1) .or. &
+         any(ctx%ixbl>[ixMhi1,ixMhi2,ixMhi3])) then
+      if (trace_spherical_profile_enabled) call trace_spherical_profile_add_time( &
+           trace_profile_time_curl_interp,trace_spherical_profile_time()-t0)
+      return
+    endif
     do i3=0,1
       do i2=0,1
         do i1=0,1
@@ -5499,26 +5569,24 @@ contains
     if (igrid<0) return
 
     {^IFTHREED
-    call trace_interp_index_3d_near(x(1),igrid,1,ixI^L,ixstart(1), &
-         ixbl1,xd1,dxc1,status)
+    call trace_interp_index_3d(x(1),igrid,1,ixI^L,ixbl1,xd1,dxc1, &
+         status,ixstart(1))
     if (status/=trace_status_active) return
-    call trace_interp_index_3d_near(x(2),igrid,2,ixI^L,ixstart(2), &
-         ixbl2,xd2,dxc2,status)
+    call trace_interp_index_3d(x(2),igrid,2,ixI^L,ixbl2,xd2,dxc2, &
+         status,ixstart(2))
     if (status/=trace_status_active) return
-    call trace_interp_index_3d_near(x(3),igrid,3,ixI^L,ixstart(3), &
-         ixbl3,xd3,dxc3,status)
+    call trace_interp_index_3d(x(3),igrid,3,ixI^L,ixbl3,xd3,dxc3, &
+         status,ixstart(3))
     }
   end subroutine trace_interp_weights_block_near
 
   subroutine trace_interp_index_3d(xval,igrid,idim,ixI^L,ixlo,frac,dxc, &
-       status)
+       status,hint)
     double precision, intent(in) :: xval
     integer, intent(in) :: igrid,idim,ixI^L
+    integer, intent(in), optional :: hint
     integer, intent(out) :: ixlo,status
     double precision, intent(out) :: frac,dxc
-
-    double precision :: xlo,xhi,tol
-    integer :: i
 
     ixlo=ixImin1
     frac=zero
@@ -5529,122 +5597,127 @@ contains
     {^IFTHREED
     select case(idim)
     case(1)
-      do i=ixImin1,ixImax1-1
-        xlo=ps(igrid)%x(i,ixImin2,ixImin3,1)
-        xhi=ps(igrid)%x(i+1,ixImin2,ixImin3,1)
-        dxc=xhi-xlo
-        tol=100.d0*epsilon(one)*max(one,max(abs(xlo),abs(xhi)))
-        if (abs(dxc)<=smalldouble) cycle
-        if (xval>=min(xlo,xhi)-tol .and. &
-             xval<=max(xlo,xhi)+tol) then
-          ixlo=i
-          frac=max(zero,min(one,(xval-xlo)/dxc))
-          status=trace_status_active
-          return
-        endif
-      enddo
+      call trace_axis_interval(ps(igrid)%x(ixImin1:ixImax1,ixImin2,ixImin3,1), &
+           ixImin1,ixMhi1,xval,stretched_dim(1),ixlo,frac,dxc,status,hint)
     case(2)
-      do i=ixImin2,ixImax2-1
-        xlo=ps(igrid)%x(ixImin1,i,ixImin3,2)
-        xhi=ps(igrid)%x(ixImin1,i+1,ixImin3,2)
-        dxc=xhi-xlo
-        tol=100.d0*epsilon(one)*max(one,max(abs(xlo),abs(xhi)))
-        if (abs(dxc)<=smalldouble) cycle
-        if (xval>=min(xlo,xhi)-tol .and. &
-             xval<=max(xlo,xhi)+tol) then
-          ixlo=i
-          frac=max(zero,min(one,(xval-xlo)/dxc))
-          status=trace_status_active
-          return
-        endif
-      enddo
+      call trace_axis_interval(ps(igrid)%x(ixImin1,ixImin2:ixImax2,ixImin3,2), &
+           ixImin2,ixMhi2,xval,stretched_dim(2),ixlo,frac,dxc,status,hint)
     case(3)
-      do i=ixImin3,ixImax3-1
-        xlo=ps(igrid)%x(ixImin1,ixImin2,i,3)
-        xhi=ps(igrid)%x(ixImin1,ixImin2,i+1,3)
-        dxc=xhi-xlo
-        tol=100.d0*epsilon(one)*max(one,max(abs(xlo),abs(xhi)))
-        if (abs(dxc)<=smalldouble) cycle
-        if (xval>=min(xlo,xhi)-tol .and. &
-             xval<=max(xlo,xhi)+tol) then
-          ixlo=i
-          frac=max(zero,min(one,(xval-xlo)/dxc))
-          status=trace_status_active
-          return
-        endif
-      enddo
+      call trace_axis_interval(ps(igrid)%x(ixImin1,ixImin2,ixImin3:ixImax3,3), &
+           ixImin3,ixMhi3,xval,stretched_dim(3),ixlo,frac,dxc,status,hint)
     end select
     }
   end subroutine trace_interp_index_3d
 
-  subroutine trace_interp_index_3d_near(xval,igrid,idim,ixI^L,ixstart, &
-       ixlo,frac,dxc,status)
-    double precision, intent(in) :: xval
-    integer, intent(in) :: igrid,idim,ixI^L,ixstart
+  pure subroutine trace_axis_interval(axis,lo,last_interior,x,stretched,ixlo,frac,dxc,status,hint)
+    integer, intent(in) :: lo,last_interior
+    double precision, intent(in) :: axis(lo:),x
+    logical, intent(in) :: stretched
+    integer, intent(in), optional :: hint
     integer, intent(out) :: ixlo,status
     double precision, intent(out) :: frac,dxc
+    integer :: hi,i,a,b,origin
+    double precision :: offset,ratio,argument,tol,xlo,xhi
+    double precision, parameter :: reltol=100.d0*epsilon(one)
 
-    double precision :: xlo,xhi,tol
-    integer :: i,ilo,ihi,idir
-
-    ixlo=ixImin1
-    frac=zero
+    ixlo=lo
     dxc=zero
+    frac=zero
     status=trace_status_out_of_domain
-    if (igrid<0) return
-
-    {^IFTHREED
-    select case(idim)
-    case(1)
-      ilo=ixImin1
-      ihi=ixImax1-1
-    case(2)
-      ilo=ixImin2
-      ihi=ixImax2-1
-    case(3)
-      ilo=ixImin3
-      ihi=ixImax3-1
-    case default
-      return
-    end select
-
-    i=max(ilo,min(ixstart,ihi))
-    do
-      select case(idim)
-      case(1)
-        xlo=ps(igrid)%x(i,ixImin2,ixImin3,1)
-        xhi=ps(igrid)%x(i+1,ixImin2,ixImin3,1)
-      case(2)
-        xlo=ps(igrid)%x(ixImin1,i,ixImin3,2)
-        xhi=ps(igrid)%x(ixImin1,i+1,ixImin3,2)
-      case(3)
-        xlo=ps(igrid)%x(ixImin1,ixImin2,i,3)
-        xhi=ps(igrid)%x(ixImin1,ixImin2,i+1,3)
-      end select
-      dxc=xhi-xlo
-      tol=100.d0*epsilon(one)*max(one,max(abs(xlo),abs(xhi)))
-      if (abs(dxc)>smalldouble .and. &
-           xval>=min(xlo,xhi)-tol .and. &
-           xval<=max(xlo,xhi)+tol) then
-        ixlo=i
-        frac=max(zero,min(one,(xval-xlo)/dxc))
+    hi=ubound(axis,1)
+    if (lo>=hi) return
+    if (.not.ieee_is_finite(x)) return
+    origin=lo
+    if (present(hint)) then
+      origin=max(lo,min(hi-1,hint))
+      if (accepts(origin)) then
+        ixlo=origin
+        dxc=axis(ixlo+1)-axis(ixlo)
+        frac=max(zero,min(one,(x-axis(ixlo))/dxc))
         status=trace_status_active
         return
       endif
+    endif
+    if (x<axis(lo)-reltol*max(one,abs(axis(lo)),abs(axis(lo+1))) .or. &
+        x>axis(hi)+reltol*max(one,abs(axis(hi-1)),abs(axis(hi)))) return
 
-      if (abs(dxc)<=smalldouble) then
-        idir=1
-      else if (xval<min(xlo,xhi)-tol) then
-        idir=-1
-      else
-        idir=1
+    a=lo
+    b=hi
+    if (stretched) then
+      ! Interior centres and each ghost strip can follow different geometric
+      ! progressions on a symmetric stretch. Treat the joins as single intervals.
+      a=min(hi,max(lo,nghostcells+1))
+      b=max(a,min(hi,last_interior))
+      if (x<axis(a)) then
+        b=a
+        a=lo
+        if (x<axis(max(lo,b-1))) then
+          b=max(lo,b-1)
+        else
+          a=max(lo,b-1)
+        endif
+      else if (x>=axis(b)) then
+        a=b
+        b=hi
+        if (x>=axis(min(hi,a+1))) then
+          a=min(hi,a+1)
+        else
+          b=min(hi,a+1)
+        endif
       endif
-
-      i=i+idir
-      if (i<ilo .or. i>ihi) exit
+    endif
+    i=a
+    if (b>a) then
+      dxc=axis(a+1)-axis(a)
+      if (dxc>smalldouble) then
+        offset=(x-axis(a))/dxc
+        if (stretched .and. b-a>=2) then
+          ! Centre spacings form a geometric series: invert its partial sum.
+          ratio=(axis(a+2)-axis(a+1))/dxc
+          if (ratio>zero .and. abs(ratio-one)>sqrt(epsilon(one))) then
+            argument=one+(ratio-one)*offset
+            if (argument>zero) offset=log(argument)/log(ratio)
+          endif
+        endif
+        i=a+int(max(zero,min(dble(b-a),offset)))
+      endif
+    endif
+    i=min(hi-1,i)
+    ! Find the first matching interval, including roundoff at cell centres.
+    do while (i>lo)
+      tol=reltol*max(one,abs(axis(i-1)),abs(axis(i)))
+      if (x>axis(i)+tol) exit
+      i=i-1
     enddo
-    }
-  end subroutine trace_interp_index_3d_near
+    do while (i<hi)
+      xlo=axis(i)
+      xhi=axis(i+1)
+      dxc=xhi-xlo
+      tol=reltol*max(one,abs(xlo),abs(xhi))
+      if (x<xlo-tol) return
+      if (dxc>smalldouble .and. x<=xhi+tol) then
+        ! A search from a higher cached index reaches the right side of a tie first.
+        do while (i<origin)
+          if (.not.accepts(i+1)) exit
+          i=i+1
+        enddo
+        ixlo=i
+        dxc=axis(i+1)-axis(i)
+        frac=max(zero,min(one,(x-axis(i))/dxc))
+        status=trace_status_active
+        return
+      endif
+      i=i+1
+    enddo
+  contains
+    pure logical function accepts(j)
+      integer, intent(in) :: j
+      double precision :: allowance
+      allowance=reltol*max(one,abs(axis(j)),abs(axis(j+1)))
+      accepts=axis(j+1)-axis(j)>smalldouble .and. &
+           x>=axis(j)-allowance .and. x<=axis(j+1)+allowance
+    end function accepts
+  end subroutine trace_axis_interval
 
   subroutine trace_spherical_local_cell_widths(x,igrid,dxloc,status)
     double precision, intent(in) :: x(ndim)
@@ -7098,15 +7171,17 @@ contains
     double precision :: near_tol,best_dist,face_dist
     integer :: igrid_next,ipe_next,inblock,step_status,face_id
     integer :: idim,best_dim,best_side
-    integer :: point_domain
+    integer :: point_domain,rk45_boundary_face
     double precision :: rk45_twist_increment
     integer :: rk45_twist_status
     logical :: newpe,stop_trace,hit_ok
-    logical :: rk45_step,rk45_twist_integrated
+    logical :: rk45_step,rk45_twist_integrated,rk45_boundary_unresolved
 
     if (.not.state%active) return
 
     rk45_step=.false.
+    rk45_boundary_face=trace_face_none
+    rk45_boundary_unresolved=.false.
     rk45_twist_increment=zero
     rk45_twist_status=trace_status_active
     rk45_twist_integrated=.false.
@@ -7122,15 +7197,17 @@ contains
       rk45_step=.true.
       call trace_summary_rk45_spherical_step(state%x,state%igrid,ds, &
            state%forward,threshold,state%rk45_h,state%sph_cache,xnext, &
-           ds_actual,step_status,state%accumulate_twist, &
-           rk45_twist_increment,rk45_twist_status,rk45_twist_integrated)
+           ds_actual,step_status,state%accumulate_twist .and. &
+           state%twist_status==trace_status_active, &
+           rk45_twist_increment,rk45_twist_status,rk45_twist_integrated, &
+           rk45_boundary_face,rk45_boundary_unresolved)
     else
       call trace_summary_rk2_step(state%x,state%igrid,ds,state%forward, &
            threshold,xnext,ds_actual,step_status,sph_cache=state%sph_cache)
     endif
     if (step_status/=trace_status_active) then
       if (step_status==trace_status_out_of_domain .and. &
-           trace_rk45_position_integrator()) then
+           trace_rk45_position_integrator() .and. .not.rk45_boundary_unresolved) then
         call trace_boundary_face_at_point(state%x,state%face,hit_ok)
         if (.not.hit_ok) then
           ^D&domain_min(^D)=xprobmin^D;
@@ -7180,9 +7257,15 @@ contains
 
     point_domain=0
     {if (trace_coordinate_in_domain(xnext(^DB),^DB)) point_domain=point_domain+1\}
-    if (point_domain/=ndim) then
-      call trace_intersect_domain(state%x,xnext,xhit,hit_ok,face_id, &
-           alpha_hit)
+    if (point_domain/=ndim .or. rk45_boundary_face/=trace_face_none) then
+      if (rk45_boundary_face/=trace_face_none) then
+        xhit=xnext
+        face_id=rk45_boundary_face
+        hit_ok=.true.
+      else
+        call trace_intersect_domain(state%x,xnext,xhit,hit_ok,face_id, &
+             alpha_hit)
+      endif
       if (hit_ok) then
         if (trace_rk45_position_integrator() .and. &
              rk45_step) then
@@ -7206,11 +7289,11 @@ contains
           endif
         endif
         state%length=state%length+segment_length
-        ! Count the nonzero terminal boundary segment as one completed step.
-        state%nstep=state%nstep+1
-        if (trace_spherical_profile_enabled .and. &
-             geo_coordinate==geo_spherical) then
-          call trace_spherical_profile_add_count(trace_profile_steps,1_8)
+        if (segment_length>zero .or. rk45_boundary_face==trace_face_none) then
+          state%nstep=state%nstep+1
+          if (trace_spherical_profile_enabled .and. geo_coordinate==geo_spherical) then
+            call trace_spherical_profile_add_count(trace_profile_steps,1_8)
+          endif
         endif
         state%x=xhit
         call trace_normalize_position(state%x)
@@ -7877,23 +7960,33 @@ contains
     type(trace_sph_interp_ctx) :: ctx
     integer :: ixI^L,ixO^L,ixA^L,ixJ^L,ixbl^D,ix^D,j,idirmin
 
-    double precision :: x(ndim)
-    integer :: igrid,locate_status
+    double precision :: x(ndim),x_owner(ndim)
+    integer :: igrid,in_domain
+    logical :: projected
 
-    x=x_input
-    call trace_normalize_position(x)
-    igrid=igrid_input
-    if (trace_periodic_phi()) then
-      call trace_locate_point_with_hint(x,igrid_input,igrid,locate_status)
-      if (locate_status/=trace_status_active) then
-        status=locate_status
-        return
-      endif
-    endif
     B=zero
     curlB=zero
     status=trace_status_bad_curl_stencil
-    if (ndim/=3 .or. geo_coordinate/=geo_spherical .or. igrid<0) return
+    if (ndim/=3 .or. geo_coordinate/=geo_spherical) return
+
+    x=x_input
+    call trace_normalize_position(x)
+    x_owner=x
+    projected=.false.
+    if (.not.trace_periodic_phi()) then
+      if (.not.all(ieee_is_finite(x))) then
+        status=trace_status_invalid_input
+        return
+      endif
+      in_domain=0
+      {if (trace_coordinate_in_domain(x(^DB),^DB)) in_domain=in_domain+1\}
+      projected=in_domain/=ndim
+      ! Find the block bordering the sample's position on the physical face.
+      ! Use the original coordinates for interpolation in the block's halo.
+      if (projected) call trace_clamp_sample_position(x_owner)
+    endif
+    call trace_locate_point_with_hint(x_owner,igrid_input,igrid,status)
+    if (status/=trace_status_active) return
 
     {^IFTHREED
     if (present(sph_cache)) then
@@ -7902,6 +7995,10 @@ contains
     else
       call trace_spherical_interp_ctx_build(x,igrid,ctx,status)
     endif
+    ! A projected sample can lie beyond the selected block's interpolation
+    ! range, especially when the block on the boundary is more refined.
+    if (projected .and. status==trace_status_out_of_domain) &
+         status=trace_status_bad_curl_stencil
     if (status/=trace_status_active) return
     call trace_spherical_sample_Bsph_ctx(ctx,threshold,B,status)
     if (status/=trace_status_active) return
@@ -8144,16 +8241,23 @@ contains
   end subroutine trace_boundary_face_at_point
 
   subroutine trace_intersect_domain(xinside,xoutside,xhit,hit_ok,face_id, &
-       alpha_out)
+       alpha_out,resolve_face_contacts)
     double precision, intent(in) :: xinside(ndim),xoutside(ndim)
     double precision, intent(out) :: xhit(ndim)
     logical, intent(out) :: hit_ok
     integer, intent(out) :: face_id
     double precision, intent(out), optional :: alpha_out
+    logical, intent(in), optional :: resolve_face_contacts
 
-    double precision :: alpha,alpha_hit,alpha_tol,delta
+    double precision :: alpha,alpha_hit,alpha_tol,delta,min_delta
     double precision :: domain_min(ndim),domain_max(ndim)
     integer :: idim,hit_dim,hit_side,candidate_face
+    logical :: resolve_contacts,lower_face
+
+    resolve_contacts=.false.
+    if (present(resolve_face_contacts)) resolve_contacts=resolve_face_contacts
+    min_delta=smalldouble
+    if (resolve_contacts) min_delta=zero
 
     ^D&domain_min(^D)=xprobmin^D;
     ^D&domain_max(^D)=xprobmax^D;
@@ -8165,7 +8269,10 @@ contains
     do idim=1,ndim
       if (.not.trace_physical_dimension(idim)) cycle
       delta=xoutside(idim)-xinside(idim)
-      if (xoutside(idim)<domain_min(idim) .and. abs(delta)>smalldouble) then
+      lower_face=xoutside(idim)<domain_min(idim)
+      if (resolve_contacts) lower_face=lower_face .or. &
+           (xoutside(idim)==domain_min(idim) .and. xinside(idim)>domain_min(idim))
+      if (lower_face .and. abs(delta)>min_delta) then
         alpha=(domain_min(idim)-xinside(idim))/delta
         if (alpha>=zero .and. alpha<=one) then
           candidate_face=trace_face_from_dim_side(idim,-1)
@@ -8180,7 +8287,7 @@ contains
           endif
         endif
       else if (xoutside(idim)>=domain_max(idim) .and. &
-           abs(delta)>smalldouble) then
+           abs(delta)>min_delta) then
         alpha=(domain_max(idim)-xinside(idim))/delta
         if (alpha>=zero .and. alpha<=one) then
           candidate_face=trace_face_from_dim_side(idim,1)
@@ -8241,11 +8348,76 @@ contains
     end select
   end function trace_face_from_dim_side
 
-  subroutine trace_cartesian_local_cell_size(x,igrid,hcell,status)
+  double precision function trace_domain_intervals(igrid) result(nshort)
+    integer, intent(in) :: igrid
+    nshort=one
+    {^IFTHREED
+    nshort=scale(dble(min(domain_nx1,domain_nx2,domain_nx3)),ps(igrid)%level-1)
+    }
+  end function trace_domain_intervals
+
+  double precision function trace_domain_step_bound(fraction) result(bound)
+    ! A finite ceiling for callers that also use dL as a length scale.
+    double precision, intent(in) :: fraction
+    double precision :: widths(ndim),rmax
+    integer :: j,g
+
+    bound=zero
+    {^IFTHREED
+    do j=1,igridstail
+      g=igrids(j)
+      widths(1)=maxval(ps(g)%x(ixGlo1+1:ixGhi1,ixGlo2,ixGlo3,1)- &
+                       ps(g)%x(ixGlo1:ixGhi1-1,ixGlo2,ixGlo3,1))
+      widths(2)=maxval(ps(g)%x(ixGlo1,ixGlo2+1:ixGhi2,ixGlo3,2)- &
+                       ps(g)%x(ixGlo1,ixGlo2:ixGhi2-1,ixGlo3,2))
+      widths(3)=maxval(ps(g)%x(ixGlo1,ixGlo2,ixGlo3+1:ixGhi3,3)- &
+                       ps(g)%x(ixGlo1,ixGlo2,ixGlo3:ixGhi3-1,3))
+      if (geo_coordinate==geo_spherical) then
+        rmax=rnode(rpxmax1_,g)
+        widths(2:3)=widths(2:3)*rmax
+      endif
+      bound=max(bound,trace_domain_intervals(g)*maxval(widths))
+    enddo
+    bound=fraction*bound
+    }
+  end function trace_domain_step_bound
+
+  subroutine trace_domain_step(x,igrid,k,cap,hmax,hcell,status,ctx)
+    double precision, intent(in) :: x(ndim),k(ndim),cap
+    integer, intent(in) :: igrid
+    double precision, intent(out) :: hmax,hcell
+    integer, intent(out) :: status
+    type(trace_sph_interp_ctx), intent(in), optional :: ctx
+    double precision :: widths(ndim),cells_per_length,nshort
+
+    status=trace_status_unsupported_geometry
+    hmax=zero
+    hcell=zero
+    {^IFTHREED
+    if (present(ctx)) then
+      widths=abs(ctx%dxc)
+      hcell=ctx%h_local
+    else
+      call trace_cartesian_local_cell_size(x,igrid,hcell,status,widths)
+      if (status/=trace_status_active) return
+    endif
+    ! k = dx/ds includes the spherical metric when x=(r,theta,phi).
+    cells_per_length=norm2(k/widths)
+    status=trace_status_invalid_input
+    if (cells_per_length<=zero) return
+    nshort=trace_domain_intervals(igrid)
+    hmax=min(abs(cap),trace_step_fraction*nshort/cells_per_length)
+    status=trace_status_active
+    }
+  end subroutine trace_domain_step
+
+  subroutine trace_cartesian_local_cell_size(x,igrid,hcell,status,widths)
     double precision, intent(in) :: x(ndim)
     integer, intent(in) :: igrid
     double precision, intent(out) :: hcell
     integer, intent(out) :: status
+
+    double precision, intent(out), optional :: widths(ndim)
 
     double precision :: dxc^D,xd^D
     integer :: ixI^L,ixbl^D
@@ -8259,6 +8431,7 @@ contains
     call trace_interp_weights_block(x,igrid,ixI^L,ixbl^D,xd^D,dxc^D, &
          status)
     if (status/=trace_status_active) return
+    if (present(widths)) widths=abs([dxc1,dxc2,dxc3])
     hcell=min(abs(dxc1),abs(dxc2))
     hcell=min(hcell,abs(dxc3))
     if (hcell<=zero) status=trace_status_out_of_domain
@@ -8395,16 +8568,19 @@ contains
       return
     endif
 
-    hmax=abs(ds)
+    call trace_cartesian_rhs_bhat(xnow,igrid,threshold,k1,igrid1,status)
+    if (status/=trace_status_active) return
+    if (trace_step_control_mode==trace_step_control_domain_fraction) then
+      call trace_domain_step(xnow,igrid1,k1,ds,hmax,hcell,status)
+      if (status/=trace_status_active) return
+    else
+      hmax=abs(ds)
+    endif
     if (hmax<=zero) then
       status=trace_status_invalid_input
       return
     endif
-    h=h_suggest
-    if (h<=zero) h=hmax
-    h=min(h,hmax)
-    hfloor=max(trace_step_min,100.d0*epsilon(one)*max(one,hmax))
-    h=max(h,hfloor)
+    call trace_rk45_initial_step(h_suggest,hmax,hcell,h,hfloor)
     sgn=one
     if (.not.forward) sgn=-one
     ^D&domain_min(^D)=xprobmin^D;
@@ -8412,9 +8588,6 @@ contains
 
     do iter=1,100
       h=max(hfloor,min(h,hmax))
-      call trace_cartesian_rhs_bhat(xnow,igrid,threshold,k1,igrid1,status)
-      if (status/=trace_status_active) return
-
       x2=xnow+sgn*h*b21*k1
       call trace_cartesian_rhs_bhat(x2,igrid1,threshold,k2,igrid2,status)
       if (status/=trace_status_active) then
@@ -8599,7 +8772,8 @@ contains
 
   subroutine trace_summary_rk45_spherical_step(xnow,igrid,ds,forward, &
        threshold,h_suggest,sph_cache,xnext,ds_actual,status, &
-       accumulate_twist,twist_increment,twist_status,twist_integrated)
+       accumulate_twist,twist_increment,twist_status,twist_integrated, &
+       boundary_face,boundary_unresolved)
     double precision, intent(in) :: xnow(ndim),ds,threshold
     integer, intent(in) :: igrid
     logical, intent(in) :: forward
@@ -8609,8 +8783,8 @@ contains
     integer, intent(out) :: status
     logical, intent(in) :: accumulate_twist
     double precision, intent(out) :: twist_increment
-    integer, intent(out) :: twist_status
-    logical, intent(out) :: twist_integrated
+    integer, intent(out) :: twist_status,boundary_face
+    logical, intent(out) :: twist_integrated,boundary_unresolved
 
     double precision, parameter :: b21=1.d0/5.d0
     double precision, parameter :: b31=3.d0/40.d0,b32=9.d0/40.d0
@@ -8636,7 +8810,8 @@ contains
     double precision :: domain_min(ndim),domain_max(ndim)
     type(trace_sph_interp_ctx) :: ctx1,ctx2,ctx3,ctx4,ctx5,ctx6
     integer :: igrid1,igrid2,igrid3,igrid4,igrid5,igrid6
-    integer :: iter,point_domain,face_id,ctx_status
+    integer :: iter,point_domain,ctx_status
+    integer, parameter :: max_attempts=100
     integer :: reject_reason
     logical :: hit_ok,field_ok
     character(len=std_len) :: field_type
@@ -8644,6 +8819,8 @@ contains
     xnext=xnow
     ds_actual=zero
     status=trace_status_active
+    boundary_face=trace_face_none
+    boundary_unresolved=.false.
     twist_increment=zero
     twist_status=trace_status_active
     twist_integrated=.false.
@@ -8652,38 +8829,38 @@ contains
       return
     endif
 
-    hmax=abs(ds)
+    field_type='Bfield'
+    call trace_spherical_interp_ctx_build_cached(xnow,igrid,sph_cache, &
+         ctx1,ctx_status)
+    if (ctx_status/=trace_status_active) then
+      status=ctx_status
+      return
+    endif
+    call get_K_spherical_ctx(ctx1,k1,field_type,threshold,field_ok)
+    if (.not.field_ok) then
+      status=trace_status_weak_field
+      return
+    endif
+    igrid1=ctx1%igrid
+    hcell=ctx1%h_local
+    if (trace_step_control_mode==trace_step_control_domain_fraction) then
+      call trace_domain_step(xnow,igrid1,k1,ds,hmax,hcell,status,ctx1)
+      if (status/=trace_status_active) return
+    else
+      hmax=abs(ds)
+    endif
     if (hmax<=zero) then
       status=trace_status_invalid_input
       return
     endif
-    h=h_suggest
-    if (h<=zero) h=hmax
-    h=min(h,hmax)
-    hfloor=max(trace_step_min,100.d0*epsilon(one)*max(one,hmax))
-    h=max(h,hfloor)
+    call trace_rk45_initial_step(h_suggest,hmax,hcell,h,hfloor)
     sgn=one
     if (.not.forward) sgn=-one
-    field_type='Bfield'
     ^D&domain_min(^D)=xprobmin^D;
     ^D&domain_max(^D)=xprobmax^D;
 
-    do iter=1,100
+    do iter=1,max_attempts
       h=max(hfloor,min(h,hmax))
-      call trace_spherical_interp_ctx_build_cached(xnow,igrid,sph_cache, &
-           ctx1,ctx_status)
-      if (ctx_status/=trace_status_active) then
-        status=ctx_status
-        return
-      endif
-      call get_K_spherical_ctx(ctx1,k1,field_type,threshold,field_ok)
-      if (.not.field_ok) then
-        status=trace_status_weak_field
-        return
-      endif
-      igrid1=ctx1%igrid
-      hcell=ctx1%h_local
-
       x2=xnow+sgn*h*b21*k1
       call trace_spherical_interp_ctx_build_cached(x2,igrid1,sph_cache, &
            ctx2,ctx_status)
@@ -8792,13 +8969,18 @@ contains
       x4err=xnow+sgn*h*(cs1*k1+cs3*k3+cs4*k4+cs5*k5+cs6*k6)
 
       point_domain=0
-      {if (trace_coordinate_in_domain(x5(^DB),^DB)) point_domain=point_domain+1\}
+      ! Include a lower-face contact approached from inside the domain.
+      {if (trace_coordinate_in_domain(x5(^DB),^DB) .and. &
+           (.not.trace_physical_dimension(^DB) .or. x5(^DB)>domain_min(^DB) .or. &
+           xnow(^DB)<=domain_min(^DB))) point_domain=point_domain+1\}
       if (point_domain/=ndim) then
-        call trace_intersect_domain(xnow,x5,xhit,hit_ok,face_id, &
-             alpha_hit)
+        hit_ok=.false.
+        if (all(ieee_is_finite(x5))) &
+             call trace_intersect_domain(xnow,x5,xhit,hit_ok,boundary_face, &
+             alpha_hit,resolve_face_contacts=.true.)
         if (hit_ok) then
           xnext=xhit
-          ds_actual=max(zero,min(one,alpha_hit))*h
+          ds_actual=trace_segment_length(xnow,xhit,h,alpha_hit)
           h_suggest=hfloor
           status=trace_status_active
           call trace_rk45_stats_note_attempt(.true.,.true.,ds_actual)
@@ -8806,8 +8988,12 @@ contains
         endif
         call trace_rk45_stats_note_attempt(.false.,.false.,h, &
              trace_rk45_reject_boundary)
-        status=trace_status_out_of_domain
-        return
+        if (h<=hfloor*(one+epsilon(one)) .or. iter==max_attempts) then
+          boundary_unresolved=.true.
+          exit
+        endif
+        h=max(hfloor,half*h)
+        cycle
       endif
 
       err=zero
@@ -8821,25 +9007,34 @@ contains
       if (hcell<=zero) hcell=hmax
       tol=trace_rk45_atol+trace_rk45_rtol*max(h,hcell)
       if (err<=tol .or. h<=hfloor*(one+epsilon(one))) then
-        xnext=x5
-        ds_actual=h
         if (accumulate_twist) then
           call trace_twist_density_at_point(xnow,ctx1%igrid,threshold,tw1, &
                twist_status,sph_cache)
-          if (twist_status==trace_status_active) &
-               call trace_twist_density_at_point(x3,ctx3%igrid,threshold,tw3, &
+          if (twist_status==trace_status_active) then
+            call trace_twist_density_at_point(x3,ctx3%igrid,threshold,tw3, &
                twist_status,sph_cache)
-          if (twist_status==trace_status_active) &
-               call trace_twist_density_at_point(x4,ctx4%igrid,threshold,tw4, &
-               twist_status,sph_cache)
-          if (twist_status==trace_status_active) &
-               call trace_twist_density_at_point(x6,ctx6%igrid,threshold,tw6, &
-               twist_status,sph_cache)
+            if (twist_status==trace_status_active) &
+                 call trace_twist_density_at_point(x4,ctx4%igrid,threshold,tw4, &
+                 twist_status,sph_cache)
+            if (twist_status==trace_status_active) &
+                 call trace_twist_density_at_point(x6,ctx6%igrid,threshold,tw6, &
+                 twist_status,sph_cache)
+            ! A smaller step can move these samples into a valid stencil.
+            if (twist_status==trace_status_bad_curl_stencil .and. &
+                 h>hfloor*(one+epsilon(one)) .and. iter<max_attempts) then
+              call trace_rk45_stats_note_attempt(.false.,.false.,h, &
+                   trace_rk45_reject_stage_failure)
+              h=max(hfloor,half*h)
+              cycle
+            endif
+          endif
           if (twist_status==trace_status_active) then
             twist_increment=h*(c1*tw1+c3*tw3+c4*tw4+c6*tw6)
             twist_integrated=.true.
           endif
         endif
+        xnext=x5
+        ds_actual=h
         if (err>zero .and. tol>zero) then
           grow=trace_rk45_safety*(tol/err)**0.2d0
           grow=max(trace_rk45_min_shrink,min(trace_rk45_max_grow,grow))
@@ -8872,7 +9067,7 @@ contains
     type(trace_sph_interp_ctx), intent(inout), optional :: sph_cache
 
     double precision :: xstage(ndim),xstage_sample(ndim),K1(ndim),K2(ndim)
-    double precision :: ds_step
+    double precision :: ds_step,hcell
     double precision :: dxb^D
     type(trace_sph_interp_ctx) :: ctx_now,ctx_stage
     integer :: ixI^L
@@ -8899,15 +9094,26 @@ contains
         status=ctx_status
         return
       endif
-      ds_step=trace_spherical_effective_step_ctx(ds,ctx_now)
       call get_K_spherical_ctx(ctx_now,K1,field_type,threshold,field_ok)
     else
-      ds_step=trace_effective_step(xnow,ds,igrid,dxb^D)
       call get_K(xnow,igrid,K1,ixI^L,dxb^D,field_type,threshold,field_ok)
     endif
     if (.not.field_ok) then
       status=trace_status_weak_field
       return
+    endif
+
+    if (trace_step_control_mode==trace_step_control_domain_fraction) then
+      if (geo_coordinate==geo_spherical) then
+        call trace_domain_step(xnow,igrid,K1,ds,ds_step,hcell,status,ctx_now)
+      else
+        call trace_domain_step(xnow,igrid,K1,ds,ds_step,hcell,status)
+      endif
+      if (status/=trace_status_active) return
+    else if (geo_coordinate==geo_spherical) then
+      ds_step=trace_spherical_effective_step_ctx(ds,ctx_now)
+    else
+      ds_step=trace_effective_step(xnow,ds,igrid,dxb^D)
     endif
 
     if (forward) then

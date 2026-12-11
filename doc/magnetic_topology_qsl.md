@@ -169,17 +169,31 @@ product arrays, and VTI writing are not distributed.
 
 ## Namelist Runner
 
-Recommended Cartesian showcase settings use RK45 with local cell-fraction
-step control:
+Selecting `rk45_cartesian` or `rk45_spherical` enables adaptive tracing with
+`domain_fraction` step control by default. The domain fraction is 1/16 in
+Cartesian geometry (including stretched grids) and 1/4 in spherical geometry.
+Both use `mt_rk45_atol = 1.d-8`, `mt_rk45_rtol = 3.d-5`, and
+`mt_rk45_tangent_rtol = 3.d-4`. The benchmark namelists use these defaults.
+To override the maximum step, set `mt_domain_fraction`; to limit steps in
+units of the local cell size, set `mt_step_control = 'cell_fraction'` and
+`mt_step_fraction` (for example, 4 for a four-cell cap).
+RK2 remains the default integrator and uses `global_cell_fraction` unless
+a step-control mode is specified.
 
-```fortran
-mt_trace_integrator   = 'rk45_cartesian'
-mt_step_control       = 'cell_fraction'
-mt_step_fraction      = 4.0d0
-mt_max_steps          = -1
-mt_rk45_rtol          = 1.d-4
-mt_rk45_tangent_rtol  = 1.d-3
-```
+At the current leaf level let $N_{\min}$ be the smallest of the three
+whole-domain cell counts. The arc-length cap is
+$h_{\max}=f N_{\min}/\sqrt{\sum_i [(dx^i/ds)/\Delta x^i]^2}$,
+where $f$ is `mt_domain_fraction` and the spacings are between
+adjacent cell centres at the tracing point. The spherical coordinate
+derivatives include the radius and latitude metric factors. On an isotropic
+Cartesian grid the cap is a fraction of the shortest domain side. On an
+anisotropic or stretched grid it also depends on field direction and local
+spacing. Uniform refinement doubles the cell counts and halves the spacings.
+
+A positive `mt_dL` further caps the physical step. RK45 starts within one
+local cell scale and adapts below the cap using its error estimates. RK2 uses
+the capped step directly. The `cell_fraction` and `global_cell_fraction`
+modes continue to use `mt_step_fraction`.
 
 The practical RK2 alternative is:
 
@@ -211,10 +225,6 @@ Typical axis-plane minimal VTI use:
   mt_ny = 128
   mt_z0 = 0.d0
   mt_trace_integrator = 'rk45_cartesian'
-  mt_step_control = 'cell_fraction'
-  mt_step_fraction = 4.0d0
-  mt_rk45_rtol = 1.d-4
-  mt_rk45_tangent_rtol = 1.d-3
   mt_max_steps = -1
   mt_compute_twist = .true.
   mt_compute_q = .true.
