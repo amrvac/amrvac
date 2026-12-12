@@ -3,7 +3,7 @@ module mod_ffhd_phys
 
 #include "amrvac.h"
 
-  use mod_global_parameters, only: std_len, const_c
+  use mod_global_parameters, only: std_len, const_c, state
   use mod_thermal_conduction, only: tc_fluid
   use mod_radiative_cooling, only: rc_fluid
   use mod_thermal_emission, only: te_fluid
@@ -142,6 +142,15 @@ module mod_ffhd_phys
   public :: ffhd_get_temperature_from_eint
   public :: ffhd_get_temperature_from_Te
 
+  logical :: ffhd_spherical = .false.
+  logical :: ffhd_tracb_requested = .false.
+  character(len=*), parameter :: spherical_tracb_error = &
+    "Spherical ffHD does not support ffhd_trac_type=4 or 6 (TRACB)"
+  logical :: use_reflux_divb = .false.
+  integer :: divb_mesh_generation = -1
+  ! Only the w component is used, as single-channel storage for fix_conserve.
+  type(state), allocatable :: reflux_divb(:)
+
 contains
 
   subroutine ffhd_read_params(files)
@@ -185,6 +194,7 @@ contains
     use mod_thermal_conduction
     use mod_radiative_cooling
     use mod_gravity, only: gravity_init
+    use mod_geometry, only: coordinate, spherical
     use mod_supertimestepping, only: sts_init, add_sts_method,&
             set_conversion_methods_to_head, set_error_handling_to_head
     use mod_eos_pi_tables
@@ -192,6 +202,9 @@ contains
     integer :: itr, idir
 
     call ffhd_read_params(par_files)
+
+    ffhd_tracb_requested = ffhd_trac .and. (ffhd_trac_type == 4 .or. ffhd_trac_type == 6)
+    if (coordinate == spherical .and. ffhd_tracb_requested) call mpistop(spherical_tracb_error)
 
     if(.not. ffhd_energy) then
       if(ffhd_thermal_conduction) then
@@ -564,8 +577,17 @@ contains
     use mod_global_parameters
     use mod_usr_methods
     use mod_convert, only: add_convert_method
-    use mod_geometry, only: coordinate
+    use mod_geometry, only: coordinate, spherical
 
+    ffhd_spherical = coordinate == spherical
+    if (ffhd_spherical) then
+      if (.not. B0field) call mpistop("Spherical ffHD requires B0field=T")
+      ! Also cover user modules that choose spherical coordinates after activation.
+      if (ffhd_tracb_requested) call mpistop(spherical_tracb_error)
+      phys_check_b0_samples => ffhd_check_b0_samples
+      phys_prepare_advection_reflux => ffhd_prepare_advection_reflux
+      phys_refresh_after_sts = ffhd_thermal_conduction
+    end if
 
     if (.not. ffhd_energy) then
        if (eos%gamma <= 0.0d0) call mpistop ("Error: eos%gamma <= 0")
@@ -862,7 +884,7 @@ contains
     call ffhd_get_rho(w,x,ixI^L,ixO^L,rho)
     rho(ixO^S)=1.d0/rho(ixO^S)
     do idir=1,ndir
-      v(ixO^S,ndir) = w(ixO^S,mom(1))*block%B0(ixO^S,idir,0)*rho(ixO^S)
+      v(ixO^S,idir) = w(ixO^S,mom(1))*block%B0(ixO^S,idir,0)*rho(ixO^S)
     end do
   end subroutine ffhd_get_v_origin
 
@@ -1277,7 +1299,7 @@ contains
 
     if (.not. qsourcesplit) then
       active = .true.
-      call add_punitb(qdt,ixI^L,ixO^L,wCT,w,x,wCTprim)
+      call add_punitb(qdt,ixI^L,ixO^L,w,wCTprim)
       if(ffhd_hyperbolic_tc) then
         call add_hyperbolic_tc_source(qdt,ixI^L,ixO^L,wCT,w,x,wCTprim)
       end if
@@ -1302,18 +1324,75 @@ contains
     end if
   end subroutine ffhd_add_source
 
-  subroutine add_punitb(qdt,ixI^L,ixO^L,wCT,w,x,wCTprim)
+  subroutine ffhd_check_b0_samples(ixI^L,ixO^L,b0)
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    use mod_global_parameters, only: ndim, ndir
+    integer, intent(in) :: ixI^L, ixO^L
+    double precision, intent(in) :: b0(ixI^S,ndir)
+    double precision, parameter :: unit_tolerance = 1.d-10
+    character(len=*), parameter :: invalid = &
+      "Spherical ffHD requires a finite unit B0 direction "// &
+      "at every center and flux face"
+
+    if (.not. all(ieee_is_finite(b0(ixO^S,:)))) call mpistop(invalid)
+    ! Bound individual components before squaring to avoid overflow on malformed input.
+    if (any(abs(b0(ixO^S,:)) > 1.d0 + unit_tolerance)) call mpistop(invalid)
+    if (any(abs(sum(b0(ixO^S,:)**2,dim=ndim+1) - 1.d0) > unit_tolerance)) call mpistop(invalid)
+  end subroutine ffhd_check_b0_samples
+
+  subroutine ffhd_prepare_advection_reflux(use_reflux, mesh_generation)
+    use mod_global_parameters
+    use mod_fix_conserve, only: init_comm_fix_conserve, store_flux, recvflux, sendflux, fix_conserve
+    logical, intent(in) :: use_reflux
+    integer, intent(in) :: mesh_generation
+    integer :: iigrid, igrid, idim, iside, i^D, ixF^L
+    double precision, allocatable :: area_b(:^D&,:,:)
+
+    use_reflux_divb = use_reflux
+    if (levmax == levmin) then
+      if (allocated(reflux_divb)) deallocate(reflux_divb)
+      return
+    end if
+    if (.not. use_reflux .or. mesh_generation == divb_mesh_generation) return
+
+    if (allocated(reflux_divb)) deallocate(reflux_divb)
+    allocate(reflux_divb(max_blocks), area_b(ixG^T,1,ndim))
+    do iigrid=1,igridstail
+      igrid=igrids(iigrid)
+      do idim=1,ndim
+        ixF^L=ixM^LL;
+        ixFmin^D=ixMlo^D-kr(idim,^D);
+        area_b(ixF^S,1,idim)=ps(igrid)%surfaceC(ixF^S,idim)*ps(igrid)%B0(ixF^S,idim,idim)
+        do iside=1,2
+          i^D=kr(^D,idim)*(2*iside-3);
+          if (neighbor_pole(i^D,igrid) /= 0 .or. neighbor_type(i^D,igrid) /= neighbor_fine) cycle
+          if (.not. allocated(reflux_divb(igrid)%w)) &
+            allocate(reflux_divb(igrid)%w(ixM^T,1), source=0.d0)
+        end do
+      end do
+      call store_flux(igrid,area_b,1,ndim,1)
+    end do
+
+    ! Reuse the actual fine-face sums and neighbor ordering. Passing +A*b_n
+    ! produces the divergence correction, opposite to the pressure flux update.
+    call init_comm_fix_conserve(1,ndim,1)
+    call recvflux(1,ndim)
+    call sendflux(1,ndim)
+    call fix_conserve(reflux_divb,1,ndim,1,1)
+    call init_comm_fix_conserve(1,ndim,nwflux)
+    divb_mesh_generation = mesh_generation
+  end subroutine ffhd_prepare_advection_reflux
+
+  subroutine add_punitb(qdt,ixI^L,ixO^L,w,wCTprim)
     use mod_global_parameters
     use mod_geometry
     integer, intent(in)             :: ixI^L,ixO^L
     double precision, intent(in)    :: qdt
-    double precision, intent(in)    :: wCT(ixI^S,1:nw),x(ixI^S,1:ndim)
     double precision, intent(in)    :: wCTprim(ixI^S,1:nw)
     double precision, intent(inout) :: w(ixI^S,1:nw)
 
-    integer                         :: idims,hxO^L
+    integer                         :: idims,hxO^L,igrid
     double precision                :: divb(ixI^S)
-    double precision                :: rhovpar(ixI^S),gradrhov(ixI^S)
 
     divb=zero
     if(slab_uniform) then
@@ -1321,10 +1400,25 @@ contains
         hxO^L=ixO^L-kr(idims,^D);
         divb(ixO^S)=divb(ixO^S)+(block%B0(ixO^S,idims,idims)-block%B0(hxO^S,idims,idims))/dxlevel(idims)
       end do
+    else if (ffhd_spherical) then
+      do idims=1,ndim
+        hxO^L=ixO^L-kr(idims,^D);
+        divb(ixO^S)=divb(ixO^S)+(block%surfaceC(ixO^S,idims)*block%B0(ixO^S,idims,idims) &
+                               -block%surfaceC(hxO^S,idims)*block%B0(hxO^S,idims,idims))
+      end do
+      divb(ixO^S)=divb(ixO^S)/block%dvolume(ixO^S)
+      if (use_reflux_divb) then
+        igrid=block%igrid
+        if (allocated(reflux_divb(igrid)%w)) divb(ixO^S)=divb(ixO^S)+reflux_divb(igrid)%w(ixO^S,1)
+      end if
     else
       call divvector(block%B0(ixI^S,1:ndir,0),ixI^L,ixO^L,divb)
     end if
-    w(ixO^S,mom(1))=w(ixO^S,mom(1))+qdt*wCTprim(ixO^S,p_)*divb(ixO^S)
+    if (ffhd_energy) then
+      w(ixO^S,mom(1))=w(ixO^S,mom(1))+qdt*wCTprim(ixO^S,p_)*divb(ixO^S)
+    else
+      w(ixO^S,mom(1))=w(ixO^S,mom(1))+qdt*(ffhd_adiab*wCTprim(ixO^S,rho_)**eos%gamma)*divb(ixO^S)
+    end if
   end subroutine add_punitb
 
   subroutine ffhd_get_rho(w,x,ixI^L,ixO^L,rho)

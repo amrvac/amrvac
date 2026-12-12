@@ -7,6 +7,7 @@ contains
 
   subroutine set_B0_grid(igrid)
     use mod_global_parameters
+    use mod_physics, only: phys_check_b0_samples
     integer, intent(in) :: igrid
     integer :: ixCoG^L
   
@@ -14,6 +15,8 @@ contains
     ixCoGmax^D=(ixGhi^D-2*nghostcells)/2+2*nghostcells;
   
     call set_B0_cell(ps(igrid)%B0(ixG^T,:,0),ps(igrid)%x,ixG^LL,ixG^LL)
+    if (associated(phys_check_b0_samples)) &
+      call phys_check_b0_samples(ixG^LL,ixM^LL,ps(igrid)%B0(ixG^T,:,0))
     if(B0fieldAllocCoarse) call set_B0_cell(psc(igrid)%B0(ixCoG^S,:,0),psc(igrid)%x,ixCoG^L,ixCoG^L)
     call set_J0_cell(igrid,ps(igrid)%J0,ixG^LL,ixM^LL^LADD1)
     call set_B0_face(igrid,ps(igrid)%x,ixG^LL,ixM^LL)
@@ -76,6 +79,7 @@ contains
   
   subroutine set_B0_face(igrid,x,ixI^L,ixO^L)
     use mod_global_parameters
+    use mod_physics, only: phys_check_b0_samples
   
     integer, intent(in) :: igrid, ixI^L, ixO^L
     double precision, intent(in) :: x(ixI^S,1:ndim)
@@ -113,6 +117,8 @@ contains
         end select
       end do
       call set_B0_cell(ps(igrid)%B0(ixI^S,:,idims),xC,ixI^L,ixC^L)
+      if (associated(phys_check_b0_samples)) &
+        call phys_check_b0_samples(ixI^L,ixC^L,ps(igrid)%B0(ixI^S,:,idims))
     end do
   end subroutine set_B0_face
 end module mod_b0

@@ -208,12 +208,11 @@ contains
     use mod_global_parameters
   
     character(len=*), intent(in) :: message !< The error message
-    integer                      :: ierrcode
   
     write(*, *) "ERROR for processor", mype, ":"
     write(*, *) trim(message)
   
-    call MPI_ABORT(icomm, ierrcode, ierrmpi)
+    call MPI_ABORT(icomm, 1, ierrmpi)
   
   end subroutine mpistop
   

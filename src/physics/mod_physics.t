@@ -42,6 +42,9 @@ module mod_physics
   !> Solve internal energy instead of total energy
   logical :: phys_internal_e=.false.
 
+  !> Refresh the full ghost state after a super time stepping source update.
+  logical :: phys_refresh_after_sts = .false.
+
   !> exclude Maxwell stress flux from momentum flux (use hydrodynamic momentum flux) for conservation fix at coarse-fine block boundaries to avoid abnormal large velocity there in strong magnetic field
   logical :: phys_hd_mom_conserve_fix = .false.
 
@@ -75,6 +78,9 @@ module mod_physics
   procedure(sub_add_source), pointer      :: phys_add_source             => null()
   procedure(sub_global_source), pointer   :: phys_global_source_after    => null()
   procedure(sub_special_advance), pointer :: phys_special_advance        => null()
+  !> Optional physics preparation before block updates and advective reflux.
+  procedure(sub_prepare_advection_reflux), pointer :: phys_prepare_advection_reflux => null()
+  procedure(sub_check_b0_samples), pointer :: phys_check_b0_samples       => null()
   procedure(sub_check_w), pointer         :: phys_check_w                => null()
   procedure(sub_get_pthermal), pointer    :: phys_get_pthermal           => null()
   procedure(sub_get_pthermal), pointer    :: phys_get_gamma1             => null()
@@ -102,6 +108,17 @@ module mod_physics
 
      subroutine sub_check_params
      end subroutine sub_check_params
+
+     subroutine sub_prepare_advection_reflux(use_reflux, mesh_generation)
+       logical, intent(in) :: use_reflux
+       integer, intent(in) :: mesh_generation
+     end subroutine sub_prepare_advection_reflux
+
+     subroutine sub_check_b0_samples(ixI^L, ixO^L, b0)
+       use mod_global_parameters, only: ndir
+       integer, intent(in) :: ixI^L, ixO^L
+       double precision, intent(in) :: b0(ixI^S,ndir)
+     end subroutine sub_check_b0_samples
 
      subroutine sub_set_mg_bounds
        use mod_global_parameters

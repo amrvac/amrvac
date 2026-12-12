@@ -21,7 +21,7 @@ contains
     double precision   :: trac_alfa, trac_dmax, trac_tau, T_bott
     integer, parameter :: niter_print = 2000
   
-    if (dtpar<=zero) then
+    if (dtpar<=zero .or. need_global_cmax) then
       dtmin_mype  = bigdouble
       cmax_mype   = zero
       tco_mype    = zero
@@ -42,16 +42,15 @@ contains
 !        call phys_get_dt(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x)
 !        dtnew=min(dtnew,qdtnew)
   
-        if (associated(usr_get_dt)) then
+        if (dtpar<=zero .and. associated(usr_get_dt)) then
            call usr_get_dt(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x)
            dtnew          = min(dtnew,qdtnew)
         end if
         dtmin_mype     = min(dtmin_mype,dtnew)
       end do
       !$OMP END PARALLEL DO
-    else
-       dtmin_mype=dtpar
     end if
+    if (dtpar>zero) dtmin_mype=dtpar
   
     if (dtmin_mype<dtmin) then
        write(unitterm,*)"Error: Time step too small!", dtmin_mype
@@ -196,6 +195,16 @@ contains
         ! these are also calculated in hxO because of local timestep
         if(nwaux>0) call phys_get_auxiliary(ixI^L,hxO^L,w,x)
   
+        ! A fixed step still needs the requested wave speed (e.g. for
+        ! hyperbolic conduction), without computing a CFL restriction.
+        if (dtpar>zero) then
+          do idims=1,ndim
+            call phys_get_cmax(wprim,x,ixI^L,ixO^L,idims,cmax)
+            cmax_mype = max(cmax_mype,maxval(cmax(ixO^S)))
+          end do
+          return
+        end if
+
         select case (type_courant)
         case (type_maxsum)
           if(slab_uniform) then
