@@ -45,9 +45,9 @@ contains
 
        if(hd_energy)then
           where(( ^D&x(ix^S,^D)+ ) >= front+smalldouble)
-             w(ix^S,e_)             = pr0/(eos%gamma-one)
+             w(ix^S,e_)             = pr0
           elsewhere
-             w(ix^S,e_)             = pr1/(eos%gamma-one)
+             w(ix^S,e_)             = pr1
           endwhere
        endif
 
