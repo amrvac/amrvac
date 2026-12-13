@@ -26,6 +26,9 @@ module mod_fix_conserve
   integer                              :: ibuf_cc, ibuf_cc_send
   integer                              :: itag, itag_cc, isend, isend_cc, irecv, irecv_cc
 
+  !> Changes when the coarse/fine flux faces are allocated for a mesh.
+  integer, protected, public :: flux_mesh_generation = 0
+
   public :: init_comm_fix_conserve
   public :: allocateBflux
   public :: deallocateBflux
@@ -398,6 +401,8 @@ module mod_fix_conserve
 
      integer :: iigrid, igrid, iside, i^D, nx^D, nxCo^D
      integer :: idir,idim,pi^D, mi^D, ph^D, mh^D ! To detect corners
+
+     flux_mesh_generation = flux_mesh_generation + 1
 
      nx^D=ixMhi^D-ixMlo^D+1;
      nxCo^D=nx^D/2;
