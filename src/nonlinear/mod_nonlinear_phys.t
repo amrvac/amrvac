@@ -10,6 +10,8 @@ module mod_nonlinear_phys
 
   !> switch between burgers (i.e. rho**2) 
   !> or nonconvex flux (i.e. rho**3)
+  !> or (3) the KPP rotating-wave flux f = (sin rho, cos rho) in 2D
+  !>     (Kurganov, Petrova & Popov 2007, SIAM J. Sci. Comput. 29, 2381)
   integer, protected, public :: nonlinear_flux_type = 1
 
   !> whether the KdV source term is added
@@ -174,8 +176,18 @@ contains
        v(ixO^S)=w(ixO^S,rho_)
     case(2)
        v(ixO^S)=3.0d0*w(ixO^S,rho_)**2
+    case(3)
+       ! KPP: f = (sin rho, cos rho), so the speeds are cos rho (x) and -sin rho (y)
+       select case(idim)
+       case(1)
+          v(ixO^S)=dcos(w(ixO^S,rho_))
+       case(2)
+          v(ixO^S)=-dsin(w(ixO^S,rho_))
+       case default
+          v(ixO^S)=zero
+       end select
     case default
-       call mpistop('Undefined fluxtype: set nonlinear_flux_type to 1 or 2')
+       call mpistop('Undefined fluxtype: set nonlinear_flux_type to 1, 2 or 3')
     end select
 
   end subroutine nonlinear_get_v
@@ -203,11 +215,26 @@ contains
     double precision, intent(inout), optional :: cmin(ixI^S,1:number_species)
     double precision, intent(in)    :: Hspeed(ixI^S,1:number_species)
     double precision :: wmean(ixI^S,nw)
+    double precision :: vL(ixI^S), vR(ixI^S)
 
     ! since get_v depends on w, the first argument should be some average over the
     ! left and right state
     wmean(ixO^S,1:nwflux)=0.5d0*(wLC(ixO^S,1:nwflux)+wRC(ixO^S,1:nwflux))
     call nonlinear_get_v(wmean, x, ixI^L, ixO^L, idim, cmax(ixI^S,1))
+
+    if (nonlinear_flux_type==3) then
+       ! non-convex flux: the speed at the mean state alone can underestimate the fan; take the
+       ! extremes over the left, right and mean states (|speed| <= 1 for KPP anyway)
+       call nonlinear_get_v(wLC, x, ixI^L, ixO^L, idim, vL)
+       call nonlinear_get_v(wRC, x, ixI^L, ixO^L, idim, vR)
+       if (present(cmin)) then
+          cmin(ixO^S,1) = min(vL(ixO^S), vR(ixO^S), cmax(ixO^S,1), zero)
+          cmax(ixO^S,1) = max(vL(ixO^S), vR(ixO^S), cmax(ixO^S,1), zero)
+       else
+          cmax(ixO^S,1) = max(abs(vL(ixO^S)), abs(vR(ixO^S)), abs(cmax(ixO^S,1)))
+       end if
+       return
+    end if
 
     if (present(cmin)) then
        cmin(ixO^S,1) = min(cmax(ixO^S,1), zero)
@@ -248,8 +275,18 @@ contains
        f(ixO^S,rho_)=half*w(ixO^S,rho_)**2
     case(2)
        f(ixO^S,rho_)=w(ixO^S,rho_)**3
+    case(3)
+       ! KPP: f = sin rho along x, cos rho along y
+       select case(idim)
+       case(1)
+          f(ixO^S,rho_)=dsin(w(ixO^S,rho_))
+       case(2)
+          f(ixO^S,rho_)=dcos(w(ixO^S,rho_))
+       case default
+          f(ixO^S,rho_)=zero
+       end select
     case default
-       call mpistop('Undefined fluxtype: set nonlinear_flux_type to 1 or 2')
+       call mpistop('Undefined fluxtype: set nonlinear_flux_type to 1, 2 or 3')
     end select
 
   end subroutine nonlinear_get_flux
