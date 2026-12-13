@@ -98,6 +98,7 @@ mod_ard_phys.o: mod_usr_methods.mod
 mod_ard_phys.o: mod_variables.mod
 mod_b0.o: mod_geometry.mod
 mod_b0.o: mod_global_parameters.mod
+mod_b0.o: mod_physics.mod
 mod_b0.o: mod_usr_methods.mod
 mod_bc_data.o: mod_comm_lib.mod
 mod_bc_data.o: mod_global_parameters.mod

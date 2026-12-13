@@ -797,6 +797,10 @@ contains
       call phys_special_advance(qtC,psa)
     end if
 
+    if (associated(phys_prepare_advection_reflux)) then
+      call phys_prepare_advection_reflux(fix_conserve_global .and. fix_conserve_at_step, flux_mesh_generation)
+    end if
+
     qdt=dtfactor*dt
     ! opedit: Just advance the active grids:
     if (lb_diagnose) lb_t0_advect1 = MPI_WTIME()

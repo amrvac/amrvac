@@ -19,7 +19,7 @@ contains
   subroutine add_split_source(prior)
     use mod_global_parameters
     use mod_ghostcells_update
-    use mod_physics, only: phys_global_source_after, phys_to_primitive
+    use mod_physics, only: phys_global_source_after, phys_to_primitive, phys_refresh_after_sts
     use mod_supertimestepping, only: is_sts_initialized, sts_add_source,sourcetype_sts,&
                                       sourcetype_sts_prior, sourcetype_sts_after, sourcetype_sts_split   
     use mod_eos, only: prepare_eos_w_fields
@@ -31,37 +31,46 @@ contains
     ! when openmp is used with intel. That could be solved otherwise, by increasing
     ! the thread stack size, but not using it at all could speed up. 
     double precision :: w1(ixG^T,1:nw)
-    double precision :: qt, tsts(3)
+    double precision :: qt, tsts(3), sts_dt
     integer :: iigrid, igrid
-    logical :: src_active
-
-    ! add stiff source terms via super time stepping
-    if(is_sts_initialized()) then
-        call timer_open(tsts)
-        select case (sourcetype_sts)
-          case (sourcetype_sts_prior)
-            if(prior) then
-              call sts_add_source(dt)
-            end if
-          case (sourcetype_sts_after)
-            if(.not. prior) then
-              call sts_add_source(dt)
-            end if
-          case (sourcetype_sts_split)
-            call sts_add_source(0.5d0*dt)
-          end select
-        time_sts = time_sts + timer_close(tsts)
-    end if
-    src_active = .false.
-
-    if ((.not.prior).and.&
-         (sourcesplit==sourcesplit_sf .or. sourcesplit==sourcesplit_ssf)) return
+    logical :: src_active, apply_sts
 
     if (prior) then
        qt=global_time
     else
        qt=global_time+dt
     end if
+
+    ! add stiff source terms via super time stepping
+    if (is_sts_initialized()) then
+      call timer_open(tsts)
+      sts_dt=dt
+      select case (sourcetype_sts)
+      case (sourcetype_sts_prior)
+        apply_sts=prior
+      case (sourcetype_sts_after)
+        apply_sts=.not. prior
+      case (sourcetype_sts_split)
+        apply_sts=.true.
+        sts_dt=half*dt
+      case default
+        apply_sts=.false.
+      end select
+      if (apply_sts) then
+        call sts_add_source(sts_dt)
+        if (phys_refresh_after_sts) then
+          ! The internal STS exchanges skip physical boundaries. Restore
+          ! ghosts from the updated conserved state at the next solver time.
+          call getbc(qt,0.d0,ps,iwstart,nwgc)
+          call prepare_eos_w_fields(ps)
+        end if
+      end if
+      time_sts = time_sts + timer_close(tsts)
+    end if
+    src_active = .false.
+
+    if ((.not.prior).and.&
+         (sourcesplit==sourcesplit_sf .or. sourcesplit==sourcesplit_ssf)) return
 
     if(any_source_split) then
       ! add normal split source terms
