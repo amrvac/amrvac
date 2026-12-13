@@ -165,6 +165,51 @@ contains
          +(ldw(ixOL^S,1:nwflux)-ldw(ixOR^S,1:nwflux))/6.0d0
     wRC(ixL^S,1:nwflux)=wLC(ixL^S,1:nwflux)
 
+    ! steepening at the contact discontinuities, before the monotonicity constraints below
+    ! (order of Colella & Woodward 1984: Eq. 1.15, then Eq. 1.10); wMax, wMin are scratch here
+    if(flatcd)then
+      ! i-2 and i+2 for the contact indicator eta~ (Colella & Woodward 1984).
+      ! flatcd forces nghostcells>=4, so both ranges are inside the block.
+      ixLL^L=ixL^L-kr(idims,^D);               !ixLL=[iMmin-3,ixMmax-1]
+      ixRR^L=ixR^L+kr(idims,^D);               !ixRR=[iMmin+1,ixMmax+3]
+      kxL^L=kxC^L-kr(idims,^D);                ! kxL=[iMmin-4,ixMmax+1]
+      d2wC(kxC^S,1:nwflux)=half*(w(kxR^S,1:nwflux)-w(kxL^S,1:nwflux))
+      call ppm_flatcd(ixI^L,kxC^L,kxL^L,kxR^L,wCT,d2wC,aa,ab)
+      if(any(kappa*aa(kxC^S)>=ab(kxC^S)))then
+        do iw=1,nwflux
+          ! second differences delta^2 w at every cell of kxC.
+          wMax(kxC^S,iw) = wCT(kxR^S,iw)-2.0d0*wCT(kxC^S,iw)+wCT(kxL^S,iw)
+
+          where(wMax(ixR^S,iw)*wMax(ixL^S,iw)<zero .and.&
+               dabs(wCT(ixR^S,iw)-wCT(ixL^S,iw))&
+               -eps*min(dabs(wCT(ixR^S,iw)),dabs(wCT(ixL^S,iw)))>zero &
+               .and. kappa*aa(ixO^S)>=ab(ixO^S)&
+               .and. dabs(d2wC(ixO^S,iw))>smalldouble)
+
+            ! eta~ = -(delta^2 w(i+1) - delta^2 w(i-1)) / (6 (w(i+1) - w(i-1))) on a uniform grid
+            !      = (w(i-2) - w(i+2) + 4 d)/(12 d) with d = (w(i+1) - w(i-1))/2, which is d2wC
+            ! (the half central difference).
+            ac(ixO^S)=(wCT(ixLL^S,iw)-wCT(ixRR^S,iw)+4.0d0*d2wC(ixO^S,iw))&
+                 /(12.0d0*d2wC(ixO^S,iw))
+            wMin(ixO^S,iw)=max(zero,min(eta1*(ac(ixO^S)-eta2),one))
+          else where
+            wMin(ixO^S,iw)=zero
+          end where
+
+          ! Colella & Woodward 1984, Eq. 1.15: the edges of a steepened cell i take the linear
+          ! extrapolations of its neighbours, w(i+1)-ldw(i+1)/2 on the right, w(i-1)+ldw(i-1)/2 on the left.
+          where(wMin(hxC^S,iw)>zero)
+            wLC(hxC^S,iw) = wLC(hxC^S,iw)*(one-wMin(hxC^S,iw))&
+                 +(wCT(hxR^S,iw)-half*ldw(hxR^S,iw))*wMin(hxC^S,iw)
+          end where
+          where(wMin(hxR^S,iw)>zero)
+            wRC(hxC^S,iw) = wRC(hxC^S,iw)*(one-wMin(hxR^S,iw))&
+                 +(wCT(hxC^S,iw)+half*ldw(hxC^S,iw))*wMin(hxR^S,iw)
+          end where
+        end do
+      end if
+    end if
+
     ! make sure that min w(i)<wLC(i)<w(i+1) same for wRC(i)
     call extremaw(ixI^L,ixO^L,w,1,wMax,wMin)
 
@@ -195,49 +240,6 @@ contains
        wLC(hxC^S,1:nwflux)= 3.0d0*wCT(hxC^S,1:nwflux)&
             -2.0d0*tmp(hxL^S,1:nwflux)
     end where
-
-    ! flattening at the contact discontinuities
-    if(flatcd)then
-      ixRR^L=ixR^L+kr(idims,^D);               !ixRR=[iMmin+1,ixMmax+3]
-      kxL^L=kxC^L-kr(idims,^D);                ! kxL=[iMmin-4,ixMmax+1]
-      ! d2wC above is assigned only over lxC, but ppm_flatcd reads it over kxC, which
-      ! reaches one plane further down (kxCmin = ixOmin-2, lxCmin = ixOmin-1). That plane
-      ! was never written, so the contact-flattening detector was fed uninitialised memory.
-      ! Re-derive it over kxC here. The extra plane needs w at kxCmin-1, which is in range
-      ! only because flatcd forces nghostcells>=4 (mod_input_output.t), so this stays
-      ! inside the flatcd branch.
-      d2wC(kxC^S,1:nwflux)=half*(w(kxR^S,1:nwflux)-w(kxL^S,1:nwflux))
-      call ppm_flatcd(ixI^L,kxC^L,kxL^L,kxR^L,wCT,d2wC,aa,ab)
-      if(any(kappa*aa(kxC^S)>=ab(kxC^S)))then
-        do iw=1,nwflux
-          where(kappa*aa(kxC^S)>=ab(kxC^S).and. dabs(dwC(kxC^S,iw))>smalldouble)
-            wMax(kxC^S,iw) = wCT(kxR^S,iw)-2.0d0*wCT(kxC^S,iw)+wCT(kxL^S,iw)
-          end where
-
-          where(wMax(ixR^S,iw)*wMax(ixL^S,iw)<zero .and.&
-               dabs(wCT(ixR^S,iw)-wCT(ixL^S,iw))&
-               -eps*min(dabs(wCT(ixR^S,iw)),dabs(wCT(ixL^S,iw)))>zero &
-               .and. kappa*aa(ixO^S)>=ab(ixO^S)&
-               .and. dabs(dwC(ixO^S,iw))>smalldouble)
-
-            ac(ixO^S)=(wCT(ixLL^S,iw)-wCT(ixRR^S,iw)+4.0d0*dwC(ixO^S,iw))&
-                 /(12.0d0*dwC(ixO^S,iw))
-            wMin(ixO^S,iw)=max(zero,min(eta1*(ac(ixO^S)-eta2),one))
-          else where
-            wMin(ixO^S,iw)=zero
-          end where
-
-          where(wMin(hxC^S,iw)>zero)
-            wLC(hxC^S,iw) = wLC(hxC^S,iw)*(one-wMin(hxC^S,iw))&
-                 +(wCT(hxC^S,iw)+half*ldw(hxC^S,iw))*wMin(hxC^S,iw)
-          end where
-          where(wMin(hxR^S,iw)>zero)
-            wRC(hxC^S,iw) = wRC(hxC^S,iw)*(one-wMin(hxR^S,iw))&
-                 +(wCT(hxR^S,iw)-half*ldw(hxR^S,iw))*wMin(hxR^S,iw)
-          end where
-        end do
-      end if
-    end if
 
     ! flattening at the shocks
     if(flatsh)then
