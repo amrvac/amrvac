@@ -59,6 +59,21 @@ module mod_usr
   character(len=20)   :: magnetogram_time
 
   integer             :: cme_exists
+
+  ! --- Virtual satellites (clouds around spacecraft) and virtual points ---
+  ! Particle order: spacecraft | spacecraft clouds (shell, spacecraft, member)
+  !                 | virtual points | virtual-point clouds (shell, point, member)
+  logical                                        :: vir_sat         = .false. ! clouds around spacecraft
+  integer                                        :: num_vir_sat     = 0       ! cloud members per shell
+  integer                                        :: num_shells      = 1       ! number of shells
+  double precision                               :: rad_cloud       = 1.d0    ! shell spacing [R_sun]
+  character(len=500)                             :: vir_points_file = ''      ! empty: no virtual points
+  integer                                        :: n_vir_points    = 0
+  logical                                        :: vir_points_cl   = .false. ! clouds around virtual points
+  character(len=5)                               :: coor_sys        = 'CAR'   ! 'CAR': fixed in sim frame, 'HEEQ'
+  double precision, allocatable                  :: vir_points_loc(:,:)       ! (r, theta, phi) in sim frame at t=0
+  integer, parameter                             :: PK_NONE=0, PK_SAT=1, PK_SATCLOUD=2, PK_VP=3, PK_VPCLOUD=4
+
       public :: bc_data_get_3d
 
 
@@ -72,18 +87,25 @@ contains
 
     namelist /rotating_frame_list/ omega_frame
     namelist /icarus_list/ amr_criterion,  num_cmes, relaxation, cme_insertion, &
-    cme_parameter_file, magnetogram_time,  amr_start_hour
+    cme_parameter_file, magnetogram_time,  amr_start_hour, &
+    vir_sat, num_vir_sat, num_shells, rad_cloud, vir_points_file
 
     do n = 1, size(files)
        open(unitpar, file=trim(files(n)), status="old", action="read")
-       ! Read in the order they appear;
-      ios = 0
+      ! rewind before each read so the order of the lists in the par file does not matter;
+      ! ios < 0: list not in this file (fine), ios > 0: list present but unreadable (stop)
+      rewind(unitpar)
       read(unitpar, nml=rotating_frame_list, iostat=ios)
-      ios = 0
+      if (ios > 0) call mpistop('usr_params_read: error in &rotating_frame_list')
+      rewind(unitpar)
       read(unitpar, nml=icarus_list,        iostat=ios)
+      if (ios > 0) call mpistop('usr_params_read: error in &icarus_list (unknown or misspelled entry?)')
       close(unitpar)
     end do
-    
+
+    if (vir_sat .and. num_vir_sat < 2) call mpistop('usr_params_read: num_vir_sat must be >= 2 when vir_sat = T')
+    if (num_shells < 1) call mpistop('usr_params_read: num_shells must be >= 1')
+
     if (num_cmes  == 0) cme_insertion = 0
     ! --- Map AMR mode (case-sensitive) ---
     select case (trim(adjustl(amr_criterion)))
@@ -265,6 +287,9 @@ contains
         end do
       end if
 
+      ! virtual points (optional, only if vir_points_file is set)
+      call read_vir_points_data()
+
 
       ! calculate timestamp for cme insertion
       timestamp(:) = relaxation*24.0+cme_insertion*24.0
@@ -297,34 +322,232 @@ contains
 
 
 
+  subroutine read_vir_points_data()
+    ! Reads the virtual points from vir_points_file.
+    ! Input coordinates per point: r [R_sun], latitude [rad], longitude [rad].
+    ! coor_sys = 'CAR' : point fixed in the simulation (corotating) frame
+    ! coor_sys = 'HEEQ': point fixed in HEEQ; converted to the simulation frame
+    !                    at t = 0 in the same way as the spacecraft
+    use mod_global_parameters
+    integer                       :: iunit, ios, i
+    double precision              :: t0
+    double precision, allocatable :: vir_points_coords(:)
+    namelist /vir_points_vars/ n_vir_points, vir_points_cl, coor_sys
+    namelist /vir_points_co/   vir_points_coords
+
+    n_vir_points = 0
+    if (len_trim(vir_points_file) == 0) return
+
+    open(newunit=iunit, file=trim(vir_points_file), action='read', status='old', iostat=ios)
+    if (ios /= 0) call mpistop('read_vir_points_data: cannot open '//trim(vir_points_file))
+    read(iunit, nml=vir_points_vars, iostat=ios)
+    if (ios /= 0) call mpistop('read_vir_points_data: error in &vir_points_vars')
+
+    if (trim(coor_sys) /= 'CAR' .and. trim(coor_sys) /= 'HEEQ') &
+      call mpistop('read_vir_points_data: coor_sys must be CAR or HEEQ')
+    if (n_vir_points > 0 .and. vir_points_cl .and. num_vir_sat < 2) &
+      call mpistop('read_vir_points_data: num_vir_sat must be >= 2 when vir_points_cl = T')
+
+    if (n_vir_points > 0) then
+      allocate(vir_points_coords(3*n_vir_points))
+      read(iunit, nml=vir_points_co, iostat=ios)
+      if (ios /= 0) call mpistop('read_vir_points_data: error in &vir_points_co')
+
+      if (allocated(vir_points_loc)) deallocate(vir_points_loc)
+      allocate(vir_points_loc(3, n_vir_points))
+      vir_points_loc = reshape(vir_points_coords, [3, n_vir_points])
+
+      t0 = (relaxation + cme_insertion)*24.d0    ! hours from simulation start to magnetogram time
+      do i = 1, n_vir_points
+        vir_points_loc(2,i) = dpi/2.d0 - vir_points_loc(2,i)          ! latitude -> co-latitude
+        if (trim(coor_sys) == 'HEEQ') &
+          vir_points_loc(3,i) = vir_points_loc(3,i) + (omega_frame - omega_HEEQ)*t0
+        vir_points_loc(3,i) = modulo(vir_points_loc(3,i), 2.d0*dpi)
+      end do
+    end if
+    close(iunit)
+  end subroutine read_vir_points_data
+
+  !> Number of particles needed for spacecraft, clouds and virtual points
+  integer function n_particles_needed()
+    integer :: ms, mv
+    ms = 0; if (vir_sat)       ms = num_vir_sat*num_shells
+    mv = 0; if (vir_points_cl) mv = num_vir_sat*num_shells
+    n_particles_needed = sat_count*(1 + ms) + n_vir_points*(1 + mv)
+  end function n_particles_needed
+
+  !> Decode a particle index into kind, owner (compact spacecraft index or
+  !> virtual-point index), shell and cloud member. Same order as generate_particles.
+  subroutine classify_particle(id, kind, owner, shell, member)
+    integer, intent(in)  :: id
+    integer, intent(out) :: kind, owner, shell, member
+    integer              :: k, ms, mv, nsc, nvc
+
+    kind = PK_NONE; owner = 0; shell = 0; member = 0
+    if (id < 1) return
+    k = id
+
+    ! 1) spacecraft
+    if (k <= sat_count) then
+      kind = PK_SAT; owner = k
+      return
+    end if
+    k = k - sat_count
+
+    ! 2) spacecraft clouds: shell, then spacecraft, then member
+    ms = 0; if (vir_sat) ms = num_vir_sat
+    nsc = sat_count*ms*num_shells
+    if (k <= nsc) then
+      kind   = PK_SATCLOUD
+      shell  = (k-1)/(sat_count*ms) + 1
+      owner  = mod((k-1)/ms, sat_count) + 1
+      member = mod(k-1, ms) + 1
+      return
+    end if
+    k = k - nsc
+
+    ! 3) virtual points
+    if (k <= n_vir_points) then
+      kind = PK_VP; owner = k
+      return
+    end if
+    k = k - n_vir_points
+
+    ! 4) virtual-point clouds: shell, then point, then member
+    mv = 0; if (vir_points_cl) mv = num_vir_sat
+    nvc = n_vir_points*mv*num_shells
+    if (k <= nvc) then
+      kind   = PK_VPCLOUD
+      shell  = (k-1)/(n_vir_points*mv) + 1
+      owner  = mod((k-1)/mv, n_vir_points) + 1
+      member = mod(k-1, mv) + 1
+    end if
+  end subroutine classify_particle
+
   subroutine generate_particles(n_particles, x, v, q, m, follow)
     use mod_particles
+    use mod_global_parameters
     integer, intent(in)           :: n_particles
     double precision, intent(out) :: x(3, n_particles), v(3, n_particles)
     double precision, intent(out) :: q(n_particles), m(n_particles)
     logical, intent(out)          :: follow(n_particles)
-    integer                       :: i, satellite_index, delta_sat
+    integer                       :: s, k, n, ip, np_needed
+    integer                       :: kind, owner, shell, member
+    character(len=11)             :: kind_name(0:4) = (/'unused     ','spacecraft ','sc cloud   ', &
+                                                        'vir point  ','vp cloud   '/)
 
-    ! only create as many particles as we have satellites
-    sat_count = min(sat_count, n_particles)
-    do i = 1, sat_count
-       v(:, i)       = 0.d0
-       q(i)          = 0.d0
-       m(i)          = 0.d0
-       call initialize_particle(x(:, i), sat_indx(i) )
-       follow(i)     = .true.
+    np_needed = n_particles_needed()
+    if (np_needed > n_particles) then
+      write(*,*) 'generate_particles: ', np_needed, ' particles needed, num_particles = ', n_particles
+      call mpistop('generate_particles: increase num_particles in &particles_list')
+    end if
+
+    ! start with all particles disabled
+    x = 0.d0; v = 0.d0; q = 0.d0; m = 0.d0
+    follow = .false.
+    ip = 0
+
+    ! 1) spacecraft
+    do s = 1, sat_count
+      ip = ip + 1
+      call initialize_particle(x(:, ip), sat_indx(s))
+      follow(ip) = .true.
     end do
 
-    ! explicitly disable the rest
-    do i = sat_count+1, n_particles
-       x(:, i)    = 0.d0
-       v(:, i)    = 0.d0
-       q(i)       = 0.d0
-       m(i)       = 0.d0
-       follow(i)  = .false.
+    ! 2) spacecraft clouds (around the spacecraft positions at t = 0)
+    if (vir_sat) then
+      do k = 1, num_shells
+        do s = 1, sat_count
+          call get_particle_cloud(x(:, s), x(:, ip+1:ip+num_vir_sat), k*rad_cloud)
+          follow(ip+1:ip+num_vir_sat) = .true.
+          ip = ip + num_vir_sat
+        end do
+      end do
+    end if
+
+    ! 3) virtual points
+    do n = 1, n_vir_points
+      ip = ip + 1
+      x(:, ip)   = vir_points_loc(:, n)
+      follow(ip) = .true.
+    end do
+
+    ! 4) virtual-point clouds
+    if (vir_points_cl) then
+      do k = 1, num_shells
+        do n = 1, n_vir_points
+          call get_particle_cloud(vir_points_loc(:, n), x(:, ip+1:ip+num_vir_sat), k*rad_cloud)
+          follow(ip+1:ip+num_vir_sat) = .true.
+          ip = ip + num_vir_sat
+        end do
+      end do
+    end if
+
+    ! mapping of particle files (only rank 0 calls this routine)
+    write(*,*) 'Particle mapping (id, kind, owner, shell, member):'
+    do n = 1, ip
+      call classify_particle(n, kind, owner, shell, member)
+      if (kind == PK_SAT .or. kind == PK_SATCLOUD) then
+        write(*,'(I6,2X,A11,2X,A11,2(2X,I3))') n, kind_name(kind), sat_name(sat_indx(owner)), shell, member
+      else
+        write(*,'(I6,2X,A11,2X,I11,2(2X,I3))') n, kind_name(kind), owner, shell, member
+      end if
     end do
 
   end subroutine generate_particles
+
+  subroutine get_particle_cloud(xc, x_cloud, rad)
+    ! Places size(x_cloud,2) points on a sphere of radius rad [R_sun] around xc = (r, theta, phi).
+    ! Two poles first; <= 6 points: the rest on the equator every 90 deg;
+    ! > 6 points: roughly equal numbers of theta and phi steps.
+    use mod_global_parameters
+    double precision, intent(in)    :: xc(3)
+    double precision, intent(inout) :: x_cloud(:, :)
+    double precision, intent(in)    :: rad
+    double precision                :: x_int(3, size(x_cloud, 2))
+    double precision                :: x_cart(3), x_delt(3), x_par_cart(3)
+    double precision                :: delta_theta_sat, delta_phi_sat
+    integer                         :: i, nc, num_phi, num_th
+
+    nc = size(x_cloud, 2)
+    if (nc < 2) call mpistop('get_particle_cloud: need at least 2 cloud points')
+
+    x_int(1, :) = rad
+    x_int(2, 1) = 0.d0;  x_int(3, 1) = 0.d0
+    x_int(2, 2) = dpi;   x_int(3, 2) = 0.d0
+
+    if (nc <= 6) then
+      do i = 1, nc-2
+        x_int(3, i+2) = mod(i, 4) * dpi/2.d0
+        x_int(2, i+2) = ceiling(real(i)/4.0) * (dpi/2.d0)
+      end do
+    else
+      num_th  = nint(sqrt(real(nc-2))) + 1
+      num_phi = ceiling(sqrt(real(nc-2)))
+      delta_theta_sat = dpi / num_th
+      delta_phi_sat   = 2.d0*dpi / num_phi
+      do i = 1, nc-2
+        x_int(3, i+2) = mod(i, num_phi) * delta_phi_sat
+        x_int(2, i+2) = ceiling(real(i)/real(num_phi)) * delta_theta_sat
+      end do
+    end if
+
+    ! centre in Cartesian coordinates
+    x_cart(1) = xc(1) * sin(xc(2)) * cos(xc(3))
+    x_cart(2) = xc(1) * sin(xc(2)) * sin(xc(3))
+    x_cart(3) = xc(1) * cos(xc(2))
+
+    do i = 1, nc
+      x_delt(1) = rad * sin(x_int(2,i)) * cos(x_int(3,i))
+      x_delt(2) = rad * sin(x_int(2,i)) * sin(x_int(3,i))
+      x_delt(3) = rad * cos(x_int(2,i))
+      x_par_cart = x_cart + x_delt
+
+      x_cloud(1, i) = sqrt(sum(x_par_cart**2))
+      x_cloud(2, i) = acos(x_par_cart(3) / x_cloud(1, i))
+      x_cloud(3, i) = modulo(atan2(x_par_cart(2), x_par_cart(1)), 2.d0*dpi)
+    end do
+  end subroutine get_particle_cloud
 
   subroutine initialize_particle(x, satellite_index)
     use mod_global_parameters
@@ -378,79 +601,76 @@ contains
     double precision, intent(in)    :: told, tnew  ! hours since simulation start
 
     ! Locals
-    integer :: sidx                 ! mapped spacecraft index (1..10)
-    integer :: npos, base           ! number of samples, start index
-    double precision :: idx0, idx1  ! fractional minute indices at told/tnew
-    integer :: i0, j0, i1, j1       ! bracketing minute samples [i, i+1]
-    double precision :: a0, a1      ! linear weights within minute [0,1)
+    ! NOTE: AMRVAC also calls this routine on trial copies of x (to choose the
+    ! particle time step), so it must not keep state between calls.
+    integer          :: kind, owner, shell, member
+    integer          :: sidx                ! spacecraft index (1..10)
+    double precision :: r0, lat0, lon0      ! ephemeris at told
+    double precision :: r1, lat1, lon1      ! ephemeris at tnew
+    double precision :: dlon, dframe
 
-    double precision :: lon0f, lon0c, lon1f, lon1c
-    double precision :: d0, d1, lon0, lon1, dlon, dframe
-    double precision :: r_f, r_c, lat_f, lat_c, lat_new
+    call classify_particle(particle_id, kind, owner, shell, member)
 
-
-    !--- Map particle -> spacecraft; exit if invalid
-    sidx = sat_indx(particle_id)
-    if (sidx <= 0) return
-
-    !--- Ephemeris size
-    npos = size(positions_list(sidx)%positions, 2)
-    if (npos <= 1) return     ! need at least 2 samples to interpolate
-
-    !--- Starting index on minute grid (1-based, clamped)
-    base = max(1, starting_index(sidx, 1))
-    if (base > npos) base = npos
-
-    !--- Hours -> fractional minute indices (relative to 'base')
-    idx0 = dble(base) + told*60.0d0
-    idx1 = dble(base) + tnew*60.0d0
-
-    ! Low/high neighbors and weights at told
-    i0 = max(1, min(npos-1, int(idx0)))     ! floor for positive idx
-    j0 = i0 + 1
-    a0 = idx0 - dble(i0)                    ! in [0,1)
-
-    ! Low/high neighbors and weights at tnew
-    i1 = max(1, min(npos-1, int(idx1)))
-    j1 = i1 + 1
-    a1 = idx1 - dble(i1)
-
-
-    !--- Wrap-aware interpolation of inertial longitude at told
-    lon0f = positions_list(sidx)%positions(9, i0)
-    lon0c = positions_list(sidx)%positions(9, j0)
-    d0    = modulo((lon0c - lon0f) + dpi, 2.d0*dpi) - dpi
-    lon0  = lon0f + a0*d0
-
-    ! and at tnew
-    lon1f = positions_list(sidx)%positions(9, i1)
-    lon1c = positions_list(sidx)%positions(9, j1)
-    d1    = modulo((lon1c - lon1f) + dpi, 2.d0*dpi) - dpi
-    lon1  = lon1f + a1*d1
-
-    ! Inertial change over the step (wrap-aware)
-    dlon  = modulo((lon1 - lon0) + dpi, 2.d0*dpi) - dpi
-
-    ! subtract rotation of the simulation frame relative to HEEQ frame of spacecraft
+    ! rotation of the simulation frame relative to HEEQ over the step
     dframe = (omega_frame - omega_HEEQ) * (tnew - told)
-    ! Advance azimuth in rotating frame and wrap to [0, 2π)
-    x(3) = modulo(x(3) + dlon - dframe, 2.d0*dpi)
-    if (x(3) < 0.d0) x(3) = x(3) + 2.d0*dpi
 
-    !--- Interpolate radius at tnew
-    r_f  = positions_list(sidx)%positions(7, i1)
-    r_c  = positions_list(sidx)%positions(7, j1)
-    x(1) = r_f + a1*(r_c - r_f)
+    select case (kind)
 
-    !--- Interpolate latitude at tnew and convert to co-latitude
-    lat_f   = positions_list(sidx)%positions(8, i1)   ! latitude [rad]
-    lat_c   = positions_list(sidx)%positions(8, j1)
-    lat_new = lat_f + a1*(lat_c - lat_f)
-    x(2)    = dpi/2.d0 - lat_new                      ! theta = π/2 − latitude
+    case (PK_SAT, PK_SATCLOUD)
+      sidx = sat_indx(owner)
+      if (sidx <= 0) return
+      if (size(positions_list(sidx)%positions, 2) <= 1) return   ! need 2 samples
 
-    ! Optional bookkeeping
-    last_index_s(sidx) = i1
+      call sat_ephemeris(sidx, told, r0, lat0, lon0)
+      call sat_ephemeris(sidx, tnew, r1, lat1, lon1)
+
+      ! inertial change of longitude over the step (wrap-aware), minus frame rotation
+      dlon = modulo((lon1 - lon0) + dpi, 2.d0*dpi) - dpi
+      x(3) = modulo(x(3) + dlon - dframe, 2.d0*dpi)
+
+      if (kind == PK_SAT) then
+        x(1) = r1
+        x(2) = dpi/2.d0 - lat1                      ! theta = pi/2 - latitude
+      else
+        ! cloud member: same displacement as its spacecraft
+        x(1) = x(1) + (r1 - r0)
+        x(2) = x(2) - (lat1 - lat0)
+      end if
+
+    case (PK_VP, PK_VPCLOUD)
+      ! CAR: fixed in the simulation frame; HEEQ: drifts with the frame rotation
+      if (trim(coor_sys) == 'HEEQ') x(3) = modulo(x(3) - dframe, 2.d0*dpi)
+
+    case default
+      return
+    end select
   end subroutine move_particle
+
+  !> Spacecraft ephemeris at t hours after simulation start, linear between
+  !> the 1-minute samples: radius [R_sun], latitude [rad], HEEQ longitude [rad]
+  subroutine sat_ephemeris(sidx, t, r, lat, lon)
+    use mod_global_parameters
+    integer,          intent(in)  :: sidx
+    double precision, intent(in)  :: t
+    double precision, intent(out) :: r, lat, lon
+    integer                       :: npos, base, i0, j0
+    double precision              :: idx, a, d
+
+    npos = size(positions_list(sidx)%positions, 2)
+    base = max(1, min(npos, starting_index(sidx, 1)))
+    idx  = dble(base) + t*60.0d0
+    i0   = max(1, min(npos-1, int(idx)))
+    j0   = i0 + 1
+    a    = idx - dble(i0)
+
+    r   = positions_list(sidx)%positions(7, i0) + &
+          a*(positions_list(sidx)%positions(7, j0) - positions_list(sidx)%positions(7, i0))
+    lat = positions_list(sidx)%positions(8, i0) + &
+          a*(positions_list(sidx)%positions(8, j0) - positions_list(sidx)%positions(8, i0))
+    d   = modulo((positions_list(sidx)%positions(9, j0) - positions_list(sidx)%positions(9, i0)) + dpi, &
+                 2.d0*dpi) - dpi
+    lon = positions_list(sidx)%positions(9, i0) + a*d
+  end subroutine sat_ephemeris
 
   subroutine initonegrid_usr(ixG^L,ix^L,w,x)
     use mod_global_parameters
@@ -808,32 +1028,15 @@ contains
 
             do i = ixOmin1, ixOmax1          ! all ghost layers, incl. the adjacent one
               r_g = x(i, ix2, ix3, 1)
-             ! if (i < ixOmax1) then          ! adjacent layer keeps the bc_data values
               w(i,ix2,ix3,mag(1)) = br_bc  * (r_ref / r_g)**2
               w(i,ix2,ix3,rho_)   = rho_bc * (r_ref / r_g)**2
               w(i,ix2,ix3,p_)     = p_bc * (w(i,ix2,ix3,rho_) / rho_bc)**eos%gamma
-             ! end if
               w(i,ix2,ix3,mom(2)) = 0.d0
               w(i,ix2,ix3,mom(3)) = -omega_frame * r_g * sin(x(i,ix2,ix3,2))   ! radial flow in inertial frame
               w(i,ix2,ix3,mag(2)) = 0.d0
               ! B parallel to v in the rotating frame: B_phi = B_r * v_phi / v_r
               w(i,ix2,ix3,mag(3)) = w(i,ix2,ix3,mag(1)) * w(i,ix2,ix3,mom(3)) / w(i,ix2,ix3,mom(1))
             end do
-!            do i = ixOmin1, ixOmax1-1   ! fill all other ghost cells
-!              r_g = x(i, ix2, ix3, 1)
-!              w(i,ix2,ix3,mag(1)) = br_bc  * (r_ref / r_g)**2
-!              w(i,ix2,ix3,rho_)   = rho_bc * (r_ref / r_g)**2
-!              w(i,ix2,ix3,mom(3)) = -omega_frame * (r_g)*sin(x(i, ix2, ix3, 2))
-!              w(i,ix2,ix3,mag(3)) = -w(i,ix2,ix3,mag(1))*omega_frame * (r_g)&
-!              *sin(x(i, ix2, ix3, 2))/w(i,ix2,ix3,mom(1))
-
-!              ! (A) isothermal:
-!              ! w(i,ix2,ix3,p_) = p_bc * ( w(i,ix2,ix3,rho_) / rho_bc )
-!
-!              ! (B) polytropic:
-!              w(i,ix2,ix3,p_)  =  p_bc * ( w(i,ix2,ix3,rho_) / rho_bc )**eos%gamma
-
-!            end do
 
             ! leave Btheta, Bphi as set by bc_data_set
  

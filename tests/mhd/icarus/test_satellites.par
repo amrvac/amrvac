@@ -1,0 +1,134 @@
+
+ &testlist
+ /
+
+ &filelist
+        autoconvert   = .true.
+        saveprim      = .true.
+        base_filename ='virtual_satellites'
+        convert_type  = 'vtuBCCmpi'
+        slice_type    = 'csv'
+        nocartesian   = .true.
+        nwauxio       = 5
+
+
+/
+
+ &savelist
+        itsave(1,1)   = 0
+        itsave(1,2)   = 0
+        tsavestart(2) = 240.0
+        dtsave_dat    = 12.0
+/
+
+
+ &stoplist
+        time_max      = 576.0d0
+ /
+
+ &methodlist
+        time_stepper      = 'twostep'
+        flux_scheme       = 20*'tvdlf'
+        !typepred1        = 20*'hancock'
+        limiter           = 20*'woodward'
+        dimsplit          = .false.
+        check_small_values = .false.
+        !fix_small_values = .true.
+        small_pressure    = 1.0d-18
+        small_density     = 1.0d-14
+        small_values_method = 'replace'
+        small_values_daverage = 8
+ /
+
+
+ &mhd_list
+       typedivbfix = 'lindepowel'
+       divbdiff = 0.08
+       mhd_rotating_frame = .true.
+       mhd_n_tracer = 1
+       SI_unit = .false.
+       mhd_particles = .true.
+       !boundary_divbfix = F, T, F, F, F, F
+       boundary_divbfix      = T, T, F, F, F, F
+       boundary_divbfix_skip = 1, 0, 0, 0, 0, 0
+ /
+
+ &particles_list
+       physics_type_particles='sample'
+       ! >= 10*(1 + num_vir_sat*num_shells) + virtual points*(1 + num_vir_sat*num_shells if vir_points_cl)
+       ! (10 fixed spacecraft slots, missing spacecraft stay empty); the run stops with the required number if too small
+       num_particles=100
+       dtsave_particles=0.225d0
+       write_individual=.true.
+       write_ensemble=.false.
+
+ /
+
+ &boundlist
+        typeboundary_min1 = 'bc_icarus', 'bc_icarus', 'special', 'special', 'bc_icarus', 'bc_icarus', 'special', 'special'
+        typeboundary_max1 = 5*'cont', 'special', 'cont', 'cont' 
+        typeboundary_min2 =8*'symm'
+        typeboundary_max2 =8*'symm'
+        typeboundary_min3 =8*'periodic'
+        typeboundary_max3 =8*'periodic'
+! saving ghost cell at inner and outer boundary
+        save_physical_boundary = .false.
+        
+ /
+
+ &meshlist
+        !stretch_dim(1)='uni'
+        !stretch_uncentered = .false.
+        refine_criterion=1
+        refine_max_level = 1
+        nbufferx1=0
+        nbufferx2=0
+        nbufferx3=0
+        block_nx1=30
+        block_nx2=8
+        block_nx3=12
+        domain_nx1= 300
+        domain_nx2= 32
+        domain_nx3= 96
+        xprobmin1=21.5
+        xprobmax1=432.5
+        xprobmin2=8.14606741573d-2
+        xprobmax2=4.18539325843d-1
+        xprobmin3=0.0d0
+        xprobmax3=1.0d0
+ /
+
+
+ &paramlist
+        typecourant='maxsum'
+        courantpar=0.7d0
+        slowsteps=10
+/
+
+&rotating_frame_list
+        omega_frame= 0.0103152d0
+/
+&bd_list
+        boundary_data_file_name= "solar_wind_2015_single_gong.vtk"
+        interp_phy_first_row=.false.
+        boundary_data_primitive=.true.
+/
+
+&icarus_list
+        amr_criterion = 'tracing'
+        num_cmes = 0
+        relaxation = 10
+        cme_insertion = 0
+        cme_parameter_file ='cme_euhforia_formatted.in'
+        magnetogram_time = '2015-06-25T01:04:00' 
+        amr_start_hour=0
+        vir_sat = .true.                 ! clouds around the spacecraft
+        num_vir_sat = 6                  ! points per shell (>= 2)
+        num_shells = 1
+        rad_cloud = 1.0                  ! shell spacing [R_sun]
+        vir_points_file = '' !'vir_points.txt'   ! remove or '' for no virtual points
+/
+ &eos_list
+        gamma=1.5d0
+ /
+

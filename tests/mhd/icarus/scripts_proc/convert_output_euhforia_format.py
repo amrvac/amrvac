@@ -1,142 +1,267 @@
-import numpy as np
-import matplotlib.pyplot as plt
-import os
-from scipy.interpolate import interp1d
-import scipy.constants
-import glob
-import dateutil.parser
-from datetime import datetime, timedelta
+"""Convert Icarus particle csv files to the EUHFORIA-style .dsv format.
+
+Usage, either as before:
+    python convert_output_euhforia_format.py relaxation 10 0 2015-06-25T01:04:00
+or with the par file of the run (magnetogram_time, relaxation, cme_insertion and
+base_filename are read from it; arguments you do give override the par file):
+    python convert_output_euhforia_format.py relaxation --par ../test_icarus.par
+    python convert_output_euhforia_format.py relaxation --par ../test_icarus.par --mapping ../run.log
+
+Which particles are converted:
+  --mapping FILE given: all particles (spacecraft, clouds, virtual points). FILE holds the
+      "Particle mapping (id, kind, owner, shell, member)" table that mod_usr prints at start-up
+      (saved stdout, or the table pasted).
+  no --mapping: only the spacecraft. They are found from
+      <base_filename>_particle_mapping.txt next to the particle files, if mod_usr writes it, or
+      else from the magnetogram date, with the same date ranges as find_trajectory_file in
+      mod_usr.t. By default particle 1, 2, ... are the spacecraft that exist, in the order
+      earth, mars, mercury, venus, sta, stb, psp, SolO, bepi, juno (packed numbering);
+      use --numbering fixed for the mod_usr version where particle n is spacecraft n.
+
+Output, next to the particle files:
+    <base>_Earth.dsv                     spacecraft (same name as before)
+    <base>_Earth_cloud_s1_m03.dsv        cloud around Earth, shell 1, member 3
+    <base>_VP2.dsv, <base>_VP2_cloud_s1_m03.dsv   virtual points and their clouds
+The columns are unchanged.
+"""
+import argparse
 import csv
+import glob
+import os
+import re
 import sys
+from datetime import datetime, timedelta
 
-# Usage : python convert_output_euhforia_format.py relaxation 10 7 2015-06-25T01:04:00
+import numpy as np
+import scipy.constants
 
+DEFAULT_PATTERN = '../test_dec7/icarus_virt_particle_*.csv'
 
-# trajectory_data = sorted(glob.glob('../test_dec7/icarus_2015_lindepowel_particle_00000?.csv'))
-trajectory_data = sorted(glob.glob('../test_inputs/da_st_surf_particle_00000?.csv'))
-
-
-##### Reading in the passed arguments
-arguments = sys.argv
-readout_start = str(arguments[1])
-relaxation = float(arguments[2])
-cme_insertion = int(arguments[3])
-magnetogram_timestamp = datetime.strptime(arguments[4], '%Y-%m-%dT%H:%M:%S')
-timestamp = relaxation+cme_insertion
-r_earth = []
-
-
-save_from_hrs = (relaxation+cme_insertion)*24.0
-save_from_index = 0
-if (readout_start == 'forecast'):
-    save_from_hrs = (relaxation+cme_insertion)*24.0
-elif (readout_start == 'cme_insertion'):
-    save_from_hrs = relaxation*24.0
-elif (readout_start == 'relaxation'):
-    save_from_hrs = 0.0
-
-start_date = magnetogram_timestamp-timedelta(days=(relaxation+cme_insertion))
-# start_date = magnetogram_timestamp-timedelta(days=(cme_insertion))
-
-
-##### Constants used in the script
+##### Constants used in the script (unchanged)
 au_in_solar_radius = 215.032
-r_sun = 6.957e+8
-r_boundary = 21.5 * r_sun
-omega = 2.865e-6 #2.97e-6
+omega = 2.865e-6          # rotation rate of the simulation frame [rad/s]
 m_p = scipy.constants.proton_mass
 au_m = 1.496e+11
 
+# spacecraft names as printed by mod_usr -> names used in the output files
+SC_NAMES = {'earth': 'Earth', 'mars': 'Mars', 'mercury': 'Mercury', 'venus': 'Venus',
+            'sta': 'STA', 'stb': 'STB', 'psp': 'PSP', 'SolO': 'SolO', 'bepi': 'Bepi',
+            'juno': 'Juno'}
+
+# first begin date and last end date of the trajectory files, as in find_trajectory_file (mod_usr.t)
+SC_DATE_RANGE = [((1975, 1), (2034, 12))] * 4 + [
+    ((2006, 10), (2030, 10)),   # sta
+    ((2006, 10), (2016, 9)),    # stb
+    ((2018, 8), (2025, 8)),     # psp
+    ((2020, 2), (2030, 11)),    # SolO
+    ((2018, 10), (2025, 11)),   # bepi
+    ((2011, 8), (2019, 6)),     # juno
+]
+
+OLD_ORDER = ['Earth', 'Mars', 'Mercury', 'Venus', 'STA', 'STB', 'PSP', 'SolO', 'Bepi', 'Juno']
+
+MAP_LINE = re.compile(r'^\s*(\d+)\s+(spacecraft|sc cloud|vir point|vp cloud)\s+(\S+)\s+(\d+)\s+(\d+)\s*$')
+PART_FILE = re.compile(r'^(.*)_particle_?(\d+)\.csv$')
+
+
+def read_mapping(path, spacecraft_only=False):
+    """{particle id: output suffix} from the start-up table printed by mod_usr."""
+    mapping = {}
+    with open(path) as f:
+        for line in f:
+            m = MAP_LINE.match(line.rstrip('\n'))
+            if not m:
+                continue
+            pid, kind, owner, shell, member = m.groups()
+            pid, shell, member = int(pid), int(shell), int(member)
+            if spacecraft_only and kind != 'spacecraft':
+                continue
+            if kind in ('spacecraft', 'sc cloud'):
+                name = SC_NAMES.get(owner, owner)
+            else:
+                name = 'VP' + owner
+            if kind in ('sc cloud', 'vp cloud'):
+                name += f'_cloud_s{shell}_m{member:02d}'
+            mapping[pid] = name
+    if not mapping:
+        sys.exit(f'No particle mapping table found in {path}')
+    return mapping
+
+
+def read_par(path):
+    """{(list, key): value} from a Fortran namelist par file (strings unquoted)."""
+    values, group = {}, None
+    with open(path) as f:
+        for raw in f:
+            line = raw.split('!', 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith('&'):
+                group = line[1:].split()[0].lower()
+                line = line[len(group) + 1:].strip()
+            if line.startswith('/'):
+                group = None
+                continue
+            for key, val in re.findall(r"(\w+)\s*=\s*('[^']*'|\"[^\"]*\"|[^,\s]+)", line):
+                values[(group, key.lower())] = val.strip('\'"')
+    return values
+
+
+def par_value(par, group, key, default=None):
+    return par.get((group, key), default)
+
+
+def spacecraft_present(when):
+    """Spacecraft numbers (1..10) that mod_usr uses for this magnetogram date: the same test
+    as the outer if in find_trajectory_file (the Fortran operator order kept as it is)."""
+    y, m = when.year, when.month
+    present = []
+    for sid, ((fy, fm), (ly, lm)) in enumerate(SC_DATE_RANGE, start=1):
+        after_start = (y > fy and not (y == fy + 1 and m == 1 and fm == 12)) or (y == fy and m > fm + 1)
+        before_end = (y < ly and not (y == ly - 1 and m == 12 and fm == 1)) or (y == ly and m < lm - 1)
+        if after_start and before_end:
+            present.append(sid)
+    return present
+
+
+def spacecraft_mapping(when, numbering):
+    """{particle id: name} for the spacecraft only, from the magnetogram date."""
+    present = spacecraft_present(when)
+    if numbering == 'fixed':
+        return {sid: OLD_ORDER[sid - 1] for sid in present}
+    return {i: OLD_ORDER[sid - 1] for i, sid in enumerate(present, start=1)}
+
 
 def get_v_lon(r, v_lon, clt):
-    v_lon_inertial = v_lon + (r)* np.sin(clt)* omega/1000
-    return v_lon_inertial
-
-for i, data in enumerate(trajectory_data):
-    csv_file = open(data, 'r')
-    file = csv.DictReader(csv_file)
-    date_csv1 = []
-    r_csv1 = []
-    clt_csv1 = []
-    lon_csv1 = []
-    lon_heeq = []
-    n_csv1 = []
-    p_csv1 = []
-    vr_csv1 = []
-    v_clt_csv1 = []
-    v_lon_csv1 = []
-    v_lon_heeq = []
-    br_csv1 = []
-    b_clt_csv1 = []
-    b_lon_csv1 = []
+    """Rotating-frame v_phi [km/s] -> inertial, r in m."""
+    return v_lon + r * np.sin(clt) * omega / 1000
 
 
-    magnetogram_time= timestamp*24.0
-    magnetogram_index = 0
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('readout_start', choices=['forecast', 'cme_insertion', 'relaxation'])
+    ap.add_argument('relaxation', type=float, nargs='?', help='days (default: from --par)')
+    ap.add_argument('cme_insertion', type=int, nargs='?', help='days (default: from --par)')
+    ap.add_argument('magnetogram_time', nargs='?', help='e.g. 2015-06-25T01:04:00 (default: from --par)')
+    ap.add_argument('--par', help='par file of the run')
+    ap.add_argument('--mapping', help='file with the particle mapping table (run stdout)')
+    ap.add_argument('--numbering', choices=['packed', 'fixed'], default='packed',
+                    help='without --mapping: particle numbering of the mod_usr version (default packed)')
+    ap.add_argument('--pattern', help=f'glob for the particle csv files (default: from --par, else {DEFAULT_PATTERN})')
+    args = ap.parse_args()
+
+    if args.par and not os.path.isfile(args.par):
+        sys.exit(f'par file not found: {args.par}')
+    par = read_par(args.par) if args.par else {}
+    par_dir = os.path.dirname(os.path.abspath(args.par)) if args.par else ''
+
+    relaxation = args.relaxation
+    if relaxation is None:
+        relaxation = float(par_value(par, 'icarus_list', 'relaxation', 'nan'))
+    cme_insertion = args.cme_insertion
+    if cme_insertion is None:
+        cme_insertion = int(par_value(par, 'icarus_list', 'cme_insertion', '0'))
+        if int(par_value(par, 'icarus_list', 'num_cmes', '0')) == 0:
+            cme_insertion = 0                       # as in mod_usr: no CMEs -> no insertion phase
+    mtime = args.magnetogram_time or par_value(par, 'icarus_list', 'magnetogram_time')
+    if mtime is None or np.isnan(relaxation):
+        sys.exit('Give relaxation, cme_insertion and magnetogram_time, or --par with an &icarus_list.')
+    # same digits as mod_usr reads: YYYY?MM?DD?hh?mm?ss with any separators
+    digits = [int(x) for x in re.findall(r'\d+', mtime)][:6]
+    magnetogram_timestamp = datetime(*digits)
+
+    pattern = args.pattern
+    base_from_par = par_value(par, 'filelist', 'base_filename')
+    if pattern is None:
+        pattern = (os.path.join(par_dir, base_from_par + '_particle*.csv') if base_from_par
+                   else DEFAULT_PATTERN)
+
+    if args.readout_start == 'forecast':
+        save_from_hrs = (relaxation + cme_insertion) * 24.0
+    elif args.readout_start == 'cme_insertion':
+        save_from_hrs = relaxation * 24.0
+    else:
+        save_from_hrs = 0.0
+
+    # simulation time 0 corresponds to this date
+    start_date = magnetogram_timestamp - timedelta(days=(relaxation + cme_insertion))
+
+    files = sorted(glob.glob(pattern))
+    if not files:
+        sys.exit(f'No particle files match {pattern}')
+    ids = sorted(int(m.group(2)) for m in map(PART_FILE.match, files) if m)
+
+    map_auto = PART_FILE.match(files[0]).group(1) + '_particle_mapping.txt'
+    if args.mapping:
+        mapping, map_src = read_mapping(args.mapping), args.mapping
+    elif os.path.isfile(map_auto):
+        mapping = read_mapping(map_auto, spacecraft_only=True)
+        map_src = f'{map_auto} (spacecraft only)'
+    else:
+        mapping = spacecraft_mapping(magnetogram_timestamp, args.numbering)
+        map_src = f'spacecraft from the magnetogram date, {args.numbering} numbering (spacecraft only)'
+    if not args.mapping:
+        print('spacecraft: ' + ', '.join(f'{pid} = {name}' for pid, name in sorted(mapping.items())))
+
+    print(f'magnetogram time {magnetogram_timestamp:%Y-%m-%dT%H:%M:%S}, relaxation {relaxation:g} d, '
+          f'cme_insertion {cme_insertion} d, start {start_date:%Y-%m-%dT%H:%M:%S}')
+    print(f'{len(files)} particle files ({pattern}), mapping: {map_src}')
+
+    n_written, n_skipped, file_path = 0, 0, ''
+    for data in files:
+        m = PART_FILE.match(data)
+        if not m:
+            print(f'skipped (name not understood): {data}')
+            continue
+        base, pid = m.group(1), int(m.group(2))
+        if pid not in mapping:
+            n_skipped += 1
+            continue
+
+        with open(data, 'r') as csv_file:
+            rows = list(csv.DictReader(csv_file, skipinitialspace=True))
+        if not rows:
+            print(f'skipped (empty): {data}')
+            continue
+
+        t = np.array([float(c['time']) for c in rows])                       # hours
+        r = np.array([float(c['x1']) for c in rows]) / au_in_solar_radius    # AU
+        clt = np.array([float(c['x2']) for c in rows])
+        lon = np.array([float(c['x3']) for c in rows])
+        n = np.array([float(c['rho']) for c in rows]) / ((10**6) * 0.5 * m_p)
+        p = np.array([float(c['p']) for c in rows])
+        vr = np.array([float(c['v1']) for c in rows])
+        vclt = np.array([float(c['v2']) for c in rows])
+        vlon = np.array([float(c['v3']) for c in rows])
+        br = np.array([float(c['b1']) for c in rows])
+        bclt = np.array([float(c['b2']) for c in rows])
+        blon = np.array([float(c['b3']) for c in rows])
+
+        vlon_heeq = get_v_lon(r * au_m, vlon, clt)
+
+        # date of every sample from its own simulation time
+        dates = [(start_date + timedelta(hours=float(tk))).strftime('%Y-%m-%dT%H:%M:%S') for tk in t]
+
+        i0 = int(np.argmax(t >= save_from_hrs)) if np.any(t >= save_from_hrs) else len(t)
+
+        file_path = f'{base}_{mapping[pid]}.dsv'
+        with open(file_path, 'w') as f:
+            f.write('date r[AU] clt[rad] lon[rad] n[1/cm^3] P[Pa] vr[km/s] vclt[km/s] vlon[km/s] Br[nT] Bclt[nT] Blon[nT]' + '\n')
+            for k in range(i0, len(t)):
+                row = (dates[k], r[k], clt[k], lon[k], n[k], p[k], vr[k], vclt[k], vlon_heeq[k],
+                       br[k], bclt[k], blon[k])
+                f.write(' '.join(str(e) for e in row) + '\n')
+        n_written += 1
+
+    print(f'{n_written} files written' + (f', e.g. {os.path.basename(file_path)}' if file_path else ''))
+    if n_skipped:
+        print(f'{n_skipped} particle files not converted (clouds or virtual points'
+              + ('' if args.mapping else '; pass --mapping to convert them') + ')')
+    missing = sorted(set(mapping) - set(ids))
+    if missing:
+        print('no particle file for: ' + ', '.join(f'{pid} = {mapping[pid]}' for pid in missing)
+              + ' (e.g. outside the domain, so AMRVAC never created it)')
 
 
-    for col in file:
-        date_csv1.append(float(col[' time']))
-        r_csv1.append(float(col[' x1'])/au_in_solar_radius)
-        clt_csv1.append(float(col[' x2']))
-        lon_csv1.append(float(col[' x3']))
-        n_csv1.append(float(col[' rho'])/((10**6)*0.5*m_p))
-        p_csv1.append(float(col[' p']))
-        vr_csv1.append(float(col[' v1']))
-        v_clt_csv1.append(float(col[' v2']))
-        v_lon_csv1.append(float(col[' v3']))
-        br_csv1.append(float(col[' b1']))
-        b_clt_csv1.append(float(col[' b2']))
-        b_lon_csv1.append(float(col[' b3']))
-
-   
-    r_earth = r_csv1
-
-    for j in range(len(date_csv1)):
-        if (date_csv1[j] >= magnetogram_time):
-            magnetogram_index = j
-            break
-
-    for j in range(len(date_csv1)):
-        if (date_csv1[j] >= save_from_hrs):
-            save_from_index = j
-            break
-    for k in range(len(date_csv1)):
-        radius_m = r_csv1[k]*au_m
-        v_lon_heeq.append(get_v_lon(radius_m, v_lon_csv1[k], clt_csv1[k]))
-        lon_heeq.append(np.mod(lon_csv1[k]+omega*timedelta(hours=(date_csv1[k]-date_csv1[magnetogram_index])).total_seconds(), 2*np.pi))
-
-
-    ###### Generate time array from simulation times
-    freq = (timedelta(hours=(date_csv1[-1]-date_csv1[0]))).total_seconds()/len(date_csv1)
-    time_array = np.arange(start_date, start_date+timedelta(hours=(date_csv1[-1]-date_csv1[0])), timedelta(seconds=freq)).astype(datetime)
-    for n in range(len(time_array)):
-        time_array[n] = time_array[n].strftime('%Y-%m-%dT%H:%M:%S')
-
-    ####### Generate set of lists to write to the output file
-    data_to_write = list(zip(time_array[save_from_index:], r_csv1[save_from_index:], clt_csv1[save_from_index:], lon_csv1[save_from_index:],n_csv1[save_from_index:], p_csv1[save_from_index:], vr_csv1[save_from_index:], v_clt_csv1[save_from_index:], v_lon_heeq[save_from_index:], br_csv1[save_from_index:], b_clt_csv1[save_from_index:], b_lon_csv1[save_from_index:]))
-
-
-    if (int(data[-5]) == 1) :
-        file_path = data[:-20]+'_Earth.dsv'
-    if (int(data[-5]) == 2) :
-        file_path = data[:-20]+'_Mars.dsv'
-    if (int(data[-5]) == 3) :
-        file_path = data[:-20]+'_Mercury.dsv'
-    if (int(data[-5]) == 4) :
-        file_path = data[:-20]+'_Venus.dsv'
-    if (int(data[-5]) == 5) :
-        file_path = data[:-20]+'_STA.dsv'
-    if (int(data[-5]) == 6) :
-        file_path = data[:-20]+'_STB.dsv'
-    if (int(data[-5]) == 7) :
-        file_path = data[:-20]+'_PSP.dsv'
-    if (int(data[-5]) == 8) :
-        file_path = data[:-20]+'_SolO.dsv'
-
-
-    # Write the array to a text file
-    with open(file_path, 'w') as file:
-        file.write('date r[AU] clt[rad] lon[rad] n[1/cm^3] P[Pa] vr[km/s] vclt[km/s] vlon[km/s] Br[nT] Bclt[nT] Blon[nT]'+'\n')
-        for row in data_to_write:
-            file.write(' '.join([str(element) for element in row]) + '\n')
+if __name__ == '__main__':
+    main()

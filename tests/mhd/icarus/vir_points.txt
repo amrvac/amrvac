@@ -1,0 +1,10 @@
+&vir_points_vars
+  n_vir_points = 5,
+  coor_sys = 'HEEQ',     ! 'CAR' (fixed in the simulation frame) or 'HEEQ'
+  vir_points_cl = .true. ! clouds around the virtual points (uses num_vir_sat, num_shells, rad_cloud)
+/
+
+! one triple per point: r [R_sun], latitude [rad], longitude [rad]
+&vir_points_co
+  vir_points_coords = 25.d0, 0.d0, 0.d0, 50.d0, 0.d0, 0.d0, 100.d0, 0.d0, 0.d0, 150.d0, 0.d0, 0.d0, 215.d0, 0.d0, 0.d0
+/

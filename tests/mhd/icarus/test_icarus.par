@@ -5,7 +5,7 @@
  &filelist
         autoconvert   = .true.
         saveprim      = .true.
-        base_filename ='test_dec7/icarus_2015_lindepowel'
+        base_filename ='icarus_standard'
         convert_type  = 'vtuBCCmpi'
         slice_type    = 'csv'
         nocartesian   = .true.
@@ -114,9 +114,9 @@
 
 &icarus_list
         amr_criterion = 'tracing'
-        num_cmes = 0
-        relaxation = 10
-        cme_insertion = 0
+        num_cmes = 5
+        relaxation = 14
+        cme_insertion = 7
         cme_parameter_file ='cme_euhforia_formatted.in'
         magnetogram_time = '2015-06-25T01:04:00' 
         amr_start_hour=0
